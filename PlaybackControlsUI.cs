@@ -70,6 +70,8 @@ public static unsafe class PlaybackControlsUI
             return;
         }
 
+        ReplayHotbars.Draw();
+
         var addon = (AtkUnitBase*)DalamudApi.GameGui.GetAddonByName("ContentsReplayPlayer").Address;
         if (addon == null || (ARealmRecorded.Config.EnablePlaybackControlHiding && !addon->IsVisible && !showUnstuckButton))
         {
@@ -288,6 +290,8 @@ public static unsafe class PlaybackControlsUI
             DalamudApi.NamePlateGui.RequestRedraw();
             save = true;
         }
+
+        save |= ImGui.Checkbox("Show Hotbars (Crystalline Conflict)", ref ARealmRecorded.Config.EnableHotbars);
 
         save |= ImGui.SliderFloat("Loading Speed", ref ARealmRecorded.Config.MaxSeekDelta, 100, 2000, "%.f%%");
         if (ImGui.IsItemHovered())

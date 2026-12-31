@@ -17,6 +17,7 @@ public class Configuration : PluginConfiguration, IPluginConfiguration
     public float CustomSpeedPreset = 30;
     public bool EnableWaymarks = true;
     public bool EnableRealNames = true;
+    public bool EnableHotbars = true;
     public int PlaybackWindowX = -1; // -1 until it has been moved
     public int PlaybackWindowY = -1;
 }

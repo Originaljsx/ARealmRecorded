@@ -91,10 +91,12 @@ public static unsafe class ReplayManager
 
         ReplayEvents.Clear();
         ReplayNames.Clear();
+        ReplayHotbars.Clear();
         if (Game.IsCrystallineConflict(loadedReplay->header.contentID))
         {
             ReplayEvents.Load(loadedReplay);
             ReplayNames.Load(loadedReplay);
+            ReplayHotbars.Load(loadedReplay);
         }
 
         Common.ContentsReplayModule->replayHeader = loadedReplay->header;
@@ -113,6 +115,7 @@ public static unsafe class ReplayManager
         CancelSkip();
         ReplayEvents.Clear();
         ReplayNames.Clear();
+        ReplayHotbars.Clear();
         return true;
     }
 
@@ -312,6 +315,7 @@ public static unsafe class ReplayManager
     public static void Dispose()
     {
         ReplayEvents.Clear();
+        ReplayHotbars.Clear();
         if (loadedReplay == null) return;
 
         if (Common.ContentsReplayModule->InPlayback)
