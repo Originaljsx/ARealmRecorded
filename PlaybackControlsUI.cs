@@ -27,11 +27,11 @@ public static unsafe class PlaybackControlsUI
     private static float lastSeek = 0;
     private static bool showUnstuckButton = false;
     private static readonly Stopwatch unstuckTimer = new();
-    private static IFontHandle skipFont;
+    private static IFontHandle gameFont;
 
-    public static void Initialize() => skipFont = DalamudApi.PluginInterface.UiBuilder.FontAtlas.NewGameFontHandle(new GameFontStyle(GameFontFamilyAndSize.Axis18));
+    public static void Initialize() => gameFont = DalamudApi.PluginInterface.UiBuilder.FontAtlas.NewGameFontHandle(new GameFontStyle(GameFontFamilyAndSize.Axis18));
 
-    public static void Dispose() => skipFont?.Dispose();
+    public static void Dispose() => gameFont?.Dispose();
 
     public static void Draw()
     {
@@ -293,24 +293,28 @@ public static unsafe class PlaybackControlsUI
         for (var i = 0; i < (isHovered ? 2 : 1); i++) // The game's buttons glow more while hovered
             drawList.AddImage(texture, center - halfSize, center + halfSize, uv0, uv1);
 
-        if (skipFont.Available)
-        {
-            using var _ = skipFont.Push();
-            var font = ImGui.GetFont();
-            var fontSize = 12 * scale;
-            var textSize = ImGui.CalcTextSize("5") * (fontSize / ImGui.GetFontSize());
-            var textPos = center + new Vector2(-textSize.X / 2, 11 * scale);
-            for (var i = 0; i < 8; i++)
-            {
-                var (sin, cos) = MathF.SinCos(i * MathF.Tau / 8);
-                drawList.AddText(font, fontSize, textPos + new Vector2(sin, cos) * scale, 0x50E08C00, "5");
-            }
-            drawList.AddText(font, fontSize, textPos, 0xFFFFFFFF, "5");
-        }
+        DrawGameText(drawList, "5", center + new Vector2(0, 11 * scale), 12 * scale, scale);
 
         drawList.PopClipRect();
         ImGui.End();
         ImGui.PopStyleVar(3);
+    }
+
+    // White with a blue glow like the game's own text, the position is the middle of its top edge
+    public static void DrawGameText(ImDrawListPtr drawList, string text, Vector2 pos, float fontSize, float scale)
+    {
+        if (!gameFont.Available) return;
+
+        using var _ = gameFont.Push();
+        var font = ImGui.GetFont();
+        var textSize = ImGui.CalcTextSize(text) * (fontSize / ImGui.GetFontSize());
+        var textPos = pos - new Vector2(textSize.X / 2, 0);
+        for (var i = 0; i < 8; i++)
+        {
+            var (sin, cos) = MathF.SinCos(i * MathF.Tau / 8);
+            drawList.AddText(font, fontSize, textPos + new Vector2(sin, cos) * scale, 0x50E08C00, text);
+        }
+        drawList.AddText(font, fontSize, textPos, 0xFFFFFFFF, text);
     }
 
     private static void DrawReplaySettings()

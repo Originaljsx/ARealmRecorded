@@ -38,6 +38,8 @@ public static unsafe class ReplayHotbars
     ];
     private static readonly Vector2[] crossIcons = [ new(0, 29), new(42, 5), new(84, 29), new(42, 53) ]; // Left, up, right, down
     private static readonly float[] crossGroups = [ 18, 156, 302, 440 ];
+    private const float crossGroupsY = 79;
+    private const float halfWidth = 266; // Half of a cross hotbar has two groups
 
     // Packets are found by size and content because opcodes change every patch
     private const ushort playerSpawnLength = 664;
@@ -64,6 +66,7 @@ public static unsafe class ReplayHotbars
     private static HotbarSlot* slots; // Copies of the saved slots
     private static readonly int[] filledSlots = new int[barCount];
     private static readonly List<(uint route, uint action)> jobActions = []; // Shown when there is no hotbar to show
+    private static readonly List<(Vector2 min, Vector2 max)> usedAreas = []; // Where hotbars were drawn this frame
     private static string lastStatus;
 
     public static void Load(FFXIVReplay* replay)
@@ -257,6 +260,7 @@ public static unsafe class ReplayHotbars
         var drawList = ImGui.GetBackgroundDrawList(ImGuiHelpers.MainViewport);
         var status = new StringBuilder();
         var isAnyDrawn = false;
+        usedAreas.Clear();
 
         if (slots != null)
         {
@@ -340,6 +344,8 @@ public static unsafe class ReplayHotbars
         var shape = hotbarShapes[layout is { } l ? Math.Clamp((int)(l.ElementFlags >> 8 & 0xFF) - 1, 0, hotbarShapes.Length - 1) : 0];
         float scale;
         var pos = layout != null ? GetLayoutPosition(layout.Value, shape.size, out scale) : GetDefaultPosition(shape.size, 20 + bar * 50, out scale);
+        var lastIcon = shape.firstIcon + shape.spacing * new Vector2(shape.columns - 1, 12 / shape.columns - 1);
+        usedAreas.Add((pos + shape.firstIcon * scale, pos + (lastIcon + new Vector2(iconSize)) * scale));
         for (var i = 0; i < 12; i++)
             DrawSlot(drawList, GetSlot((uint)bar, (uint)i), pos + (shape.firstIcon + shape.spacing * new Vector2(i % shape.columns, i / shape.columns)) * scale, new Vector2(iconSize * scale), ms);
     }
@@ -364,18 +370,128 @@ public static unsafe class ReplayHotbars
         for (var i = 0; i < 4; i++)
         {
             var group = isAlternate && i is 1 or 2 ? 3 - i : i;
-            DrawCrossGroup(drawList, bar, i, pos + new Vector2(crossGroups[group], 79) * scale, scale, ms);
+            DrawCrossGroup(drawList, bar, i, pos + new Vector2(crossGroups[group], crossGroupsY) * scale, scale, ms);
         }
 
-        // Without its own position the double cross hotbar replaces the cross hotbar while it is used, which isn't recorded
-        var isPvPSetting = DalamudApi.GameConfig.TryGet(UiConfigOption.HotbarCrossSetPvpModeActive, out uint pvpSettings) && pvpSettings != 0;
-        if (DalamudApi.GameConfig.TryGet(isPvPSetting ? UiConfigOption.HotbarWXHBEnablePvP : UiConfigOption.HotbarWXHBEnable, out uint isEnabled) && isEnabled != 0
-            && DalamudApi.GameConfig.TryGet(UiConfigOption.HotbarWXHBFreeLayout, out uint isSeparate) && isSeparate != 0)
+        usedAreas.Add((pos + new Vector2(crossGroups[0], crossGroupsY + 5) * scale, pos + new Vector2(crossGroups[3] + 128, crossGroupsY + 97) * scale));
+
+        // Halves are counted over all sets: set 1 left, set 1 right, set 2 left...
+        var set = bar - hotbarCount;
+        var shownHalves = new HashSet<int> { set * 2, set * 2 + 1 };
+        var isPvPSetting = GetOption(UiConfigOption.HotbarCrossSetPvpModeActive) != 0;
+        var operation = GetOption(UiConfigOption.HotbarCrossOperation); // 0 is hold, 1 is toggle, 2 is both
+        status.Append($", active set {GetOption(UiConfigOption.HotbarCrossActiveSetPvP)}, display type {displayType}, operation {operation}, PvP settings {(isPvPSetting ? 1 : 0)}");
+
+        // Double cross hotbars, used by pressing a trigger twice. That isn't recorded, so they are always shown
+        var isDoubleCrossEnabled = GetOption(isPvPSetting ? UiConfigOption.HotbarWXHBEnablePvP : UiConfigOption.HotbarWXHBEnable) != 0;
+        var doubleCrossLeft = GetOption(isPvPSetting ? UiConfigOption.HotbarWXHBSetLeftPvP : UiConfigOption.HotbarWXHBSetLeft);
+        var doubleCrossRight = GetOption(isPvPSetting ? UiConfigOption.HotbarWXHBSetRightPvP : UiConfigOption.HotbarWXHBSetRight);
+        var hasAllButtons = GetOption(isPvPSetting ? UiConfigOption.HotbarWXHB8ButtonPvP : UiConfigOption.HotbarWXHB8Button) != 0;
+        var isSeparate = GetOption(UiConfigOption.HotbarWXHBFreeLayout) != 0;
+        status.Append($", double cross {(isDoubleCrossEnabled ? 1 : 0)} (left {doubleCrossLeft}, right {doubleCrossRight}, 8 buttons {(hasAllButtons ? 1 : 0)}, separate {(isSeparate ? 1 : 0)}, always shown {GetOption(UiConfigOption.HotbarWXHBDisplay)})");
+        if (isDoubleCrossEnabled && operation == 0)
         {
-            DrawDoubleCrossHotbar(drawList, "_ActionDoubleCrossL", isPvPSetting ? UiConfigOption.HotbarWXHBSetLeftPvP : UiConfigOption.HotbarWXHBSetLeft, status, ms);
-            DrawDoubleCrossHotbar(drawList, "_ActionDoubleCrossR", isPvPSetting ? UiConfigOption.HotbarWXHBSetRightPvP : UiConfigOption.HotbarWXHBSetRight, status, ms);
+            DrawDoubleCross("_ActionDoubleCrossL", "double cross left", doubleCrossLeft, 0);
+            DrawDoubleCross("_ActionDoubleCrossR", "double cross right", doubleCrossRight, 2);
+        }
+
+        // Expanded hold, used by holding a trigger and then the other. The settings are named after the second one
+        var isExpandedEnabled = GetOption(isPvPSetting ? UiConfigOption.HotbarCrossAdvancedSettingPvp : UiConfigOption.HotbarCrossAdvancedSetting) != 0;
+        var leftToRight = GetOption(isPvPSetting ? UiConfigOption.HotbarCrossAdvancedSettingRightPvp : UiConfigOption.HotbarCrossAdvancedSettingRight);
+        var rightToLeft = GetOption(isPvPSetting ? UiConfigOption.HotbarCrossAdvancedSettingLeftPvp : UiConfigOption.HotbarCrossAdvancedSettingLeft);
+        status.Append($", expanded hold {(isExpandedEnabled ? 1 : 0)} (left to right {leftToRight}, right to left {rightToLeft})");
+        if (isExpandedEnabled && operation != 1)
+        {
+            DrawExpanded("L \u2192 R", "expanded left to right", leftToRight, 0);
+            DrawExpanded("R \u2192 L", "expanded right to left", rightToLeft, 2);
         }
         return true;
+
+        void DrawDoubleCross(string addonName, string name, uint value, int column)
+        {
+            var half = GetHalf(value, set);
+            if (half < 0 || !HasSlots(half, hasAllButtons)) return;
+
+            var halfScale = scale;
+            var halfPos = Vector2.Zero;
+            var source = "above";
+            if (TryGetLayout(addonName, out var halfLayout))
+            {
+                halfPos = GetLayoutPosition(halfLayout, new Vector2(halfWidth, 140), out halfScale) + new Vector2(0, 18) * halfScale;
+                source = "HUD layout";
+            }
+
+            // The game shows it in place of the cross hotbar if it isn't separate, so its own position can be a bad one
+            if (source == "above" || !isSeparate && IsAreaUsed(GetHalfArea(halfPos, halfScale), 10 * halfScale))
+            {
+                halfScale = scale;
+                halfPos = GetFreePosition(pos, scale, column);
+                source = "above";
+            }
+
+            DrawHalf(drawList, half, hasAllButtons, halfPos, halfScale, ms);
+            if (hasAllButtons)
+                shownHalves.Add(half);
+            status.Append($", {name} is {GetHalfName(half)} ({source})");
+        }
+
+        void DrawExpanded(string label, string name, uint value, int column)
+        {
+            var half = GetHalf(value, set);
+            if (half < 0 || !HasSlots(half, true) || !shownHalves.Add(half)) return;
+
+            var halfPos = GetFreePosition(pos, scale, column);
+            DrawHalf(drawList, half, true, halfPos, scale, ms);
+            PlaybackControlsUI.DrawGameText(drawList, label, halfPos + new Vector2(halfWidth / 2, -8) * scale, 14 * scale, scale);
+            status.Append($", {name} is {GetHalfName(half)} (above)");
+        }
+    }
+
+    private static uint GetOption(UiConfigOption option) => DalamudApi.GameConfig.TryGet(option, out uint value) ? value : 0;
+
+    // 0-15 are the halves of the 8 sets, 16-17 are of the next set and 18-19 of the previous set
+    private static int GetHalf(uint value, int set) => value switch
+    {
+        < 16 => (int)value,
+        < 20 => (set + (value < 18 ? 1 : 7)) % 8 * 2 + (int)value % 2,
+        _ => -1
+    };
+
+    private static string GetHalfName(int half) => $"set {half / 2 + 1} {(half % 2 == 0 ? "left" : "right")}";
+
+    private static HotbarSlot* GetHalfSlot(int half, int slot) => GetSlot((uint)(hotbarCount + half / 2), (uint)(half % 2 * 8 + slot));
+
+    // The first 4 slots are the D-pad
+    private static bool HasSlots(int half, bool hasAllButtons)
+    {
+        for (var i = hasAllButtons ? 0 : 4; i < 8; i++)
+        {
+            if (GetHalfSlot(half, i)->CommandType != HotbarSlotType.Empty) return true;
+        }
+        return false;
+    }
+
+    private static (Vector2 min, Vector2 max) GetHalfArea(Vector2 pos, float scale) => (pos + new Vector2(0, 5) * scale, pos + new Vector2(halfWidth, 97) * scale);
+
+    private static bool IsAreaUsed((Vector2 min, Vector2 max) area, float margin) =>
+        usedAreas.Exists(a => a.min.X < area.max.X - margin && a.max.X > area.min.X + margin && a.min.Y < area.max.Y - margin && a.max.Y > area.min.Y + margin);
+
+    // The nearest free row above the cross hotbar, or below it if there is none
+    private static Vector2 GetFreePosition(Vector2 crossPos, float scale, int column)
+    {
+        const int rowHeight = 112;
+        var first = crossPos + new Vector2(crossGroups[column], crossGroupsY - rowHeight) * scale;
+        var screenMin = ImGuiHelpers.MainViewport.Pos;
+        var screenMax = screenMin + ImGuiHelpers.MainViewport.Size;
+        for (var i = 0; i < 16; i++)
+        {
+            var row = i < 8 ? -i : i - 6;
+            var pos = first + new Vector2(0, row * rowHeight * scale);
+            var area = GetHalfArea(pos, scale);
+            area.min.Y -= 13 * scale; // Space for the label
+            if (area.min.Y >= screenMin.Y && area.max.Y <= screenMax.Y && !IsAreaUsed(area, 0)) return pos;
+        }
+        return first;
     }
 
     // Changing sets isn't recorded, so this is the last one used in PvP, or else the first one with something in it
@@ -386,16 +502,13 @@ public static unsafe class ReplayHotbars
         return Array.FindIndex(filledSlots, hotbarCount, count => count > 0);
     }
 
-    private static void DrawDoubleCrossHotbar(ImDrawListPtr drawList, string addonName, UiConfigOption option, StringBuilder status, uint ms)
+    private static void DrawHalf(ImDrawListPtr drawList, int half, bool hasAllButtons, Vector2 pos, float scale, uint ms)
     {
-        // Each cross hotbar has a left and a right half
-        if (!DalamudApi.GameConfig.TryGet(option, out uint half) || half >= (barCount - hotbarCount) * 2 || !TryGetLayout(addonName, out var layout)) return;
-
-        var bar = hotbarCount + (int)half / 2;
-        var firstGroup = (int)half % 2 * 2;
-        var pos = GetLayoutPosition(layout, new Vector2(266, 140), out var scale) + new Vector2(0, 18) * scale;
-        status.Append($", double cross hotbar {bar - hotbarCount + 1}{(firstGroup == 0 ? "L" : "R")}");
-        DrawCrossGroup(drawList, bar, firstGroup, pos, scale, ms);
+        usedAreas.Add(GetHalfArea(pos, scale));
+        var bar = hotbarCount + half / 2;
+        var firstGroup = half % 2 * 2;
+        if (hasAllButtons)
+            DrawCrossGroup(drawList, bar, firstGroup, pos, scale, ms);
         DrawCrossGroup(drawList, bar, firstGroup + 1, pos + new Vector2(138, 0) * scale, scale, ms);
     }
 
