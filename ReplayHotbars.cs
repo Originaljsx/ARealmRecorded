@@ -4,6 +4,7 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Dalamud.Bindings.ImGui;
+using Dalamud.Game.ClientState.Objects.SubKinds;
 using Dalamud.Game.Config;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Utility;
@@ -12,12 +13,12 @@ using FFXIVClientStructs.FFXIV.Component.GUI;
 using Hypostasis.Game.Structures;
 using Lumina.Excel.Sheets;
 using HotbarSlot = FFXIVClientStructs.FFXIV.Client.UI.Misc.RaptureHotbarModule.HotbarSlot;
-using ActionManager = FFXIVClientStructs.FFXIV.Client.Game.ActionManager;
 using HotbarSlotType = FFXIVClientStructs.FFXIV.Client.UI.Misc.RaptureHotbarModule.HotbarSlotType;
 
 namespace ARealmRecorded;
 
 // Draws the recording player's saved PvP hotbars where they are in the HUD layout.
+// Other players' hotbars aren't in the recording, so for them it's a row of their job's actions.
 // It is only a picture: there is nothing to click, and the game's hotbars and cooldowns are never changed
 public static unsafe class ReplayHotbars
 {
@@ -57,48 +58,86 @@ public static unsafe class ReplayHotbars
     private const uint sprintAction = 29057;
     private static readonly uint[] commonActions = [ 29711, 29056, 29054, sprintAction ]; // Recuperate, Purify, Guard, Sprint
 
+    private const uint comboMS = 15_000;
+
+    // These are in the recording as actions, but nobody presses them
+    private const ushort effectIcon = 405;
+    private static readonly uint[] effectActions = [ 29131, 29498, 29559 ]; // Terminal Trigger and Sky Shatter when they end by themselves, Hollow Nozuchi
+
+    // Actions that replace another, but are missing from the game's list of them
+    private static readonly Dictionary<uint, uint> otherReplacements = new()
+    {
+        [29503] = 29500, [29510] = 29500, [29707] = 29500, [41452] = 29500, // Assassinate, Forked Raiju, Fleeting Raiju, Zesho Meppo
+        [29650] = 29649, [29651] = 29649, [30896] = 29649, [41473] = 29649, // Fire
+        [29654] = 29653, [29655] = 29653, [30897] = 29653, [41474] = 29653, // Blizzard
+        [39169] = 39157, [39170] = 39157, [39171] = 39157, [39172] = 39157, // Generations
+        [39187] = 39185, [39188] = 39185, // Backlash
+        [39192] = 39191, [39193] = 39191, [39194] = 39191, [39195] = 39191, [39196] = 39191, // Fire in Red
+        [39200] = 39204, [39201] = 39204, [39202] = 39204, [39203] = 39204 // Creature Motif
+    };
+
+    private const int litMS = 500; // How long a button is lit after it was used
+    private const int recentMS = 6_000;
+    private const int recentFadeMS = 1_000;
+    private const int recentSlideMS = 200;
+    private const int recentCount = 8;
+
     private record struct Use(uint MS, long ReadyMS, int RecastMS, int Charges);
 
-    private static readonly Dictionary<byte, List<Use>> cooldowns = [];
-    private static readonly List<(uint ms, uint action)> actions = [];
-    private static readonly List<(uint ms, uint value, uint max)> limitGauge = [];
-    private static uint recorderJob;
+    private class Button
+    {
+        public uint Route; // For combos on a single button
+        public uint Action;
+        public readonly List<(uint ms, uint action)> Uses = [];
+    }
+
+    private class Player
+    {
+        public uint Job;
+        public readonly Dictionary<byte, List<Use>> Cooldowns = [];
+        public readonly List<(uint ms, uint action)> Actions = [];
+        public readonly Dictionary<uint, uint> Casts = [];
+        public readonly List<Button> Buttons = []; // All actions of the job
+    }
+
+    private static readonly Dictionary<uint, Player> players = [];
+    private static Player recorder;
+    private static readonly List<(uint ms, uint value, uint max)> limitGauge = []; // Only recorded for the recording player
+    private static readonly Dictionary<uint, List<(uint action, int type, uint param)>> replacements = [];
+    private static readonly Dictionary<(uint route, uint action), uint> comboReplacements = []; // Actions that replace one step of a combo
+    private static readonly HashSet<uint> statuses = []; // Of the player that is being drawn
     private static HotbarSlot* slots; // Copies of the saved slots
     private static readonly int[] filledSlots = new int[barCount];
-    private static readonly List<(uint route, uint action)> jobActions = []; // Shown when there is no hotbar to show
     private static readonly List<(Vector2 min, Vector2 max)> usedAreas = []; // Where hotbars were drawn this frame
+    private static string draggedWindow;
+    private static bool isDragged;
+    private static Vector2 dragOffset;
     private static string lastStatus;
 
     public static void Load(FFXIVReplay* replay)
     {
         Clear();
 
-        var recorder = FindRecorder(replay);
-        if (recorder == 0)
-        {
-            DalamudApi.LogInfo("Replay hotbars: not available, the recording player was not found");
-            return;
-        }
-
+        LoadReplacements();
+        var recorderID = FindRecorder(replay);
         var sheet = DalamudApi.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>();
-        var casts = new Dictionary<uint, uint>();
 
         FFXIVReplay.DataSegment* segment;
         for (var offset = 0u; (segment = replay->GetDataSegment(offset)) != null; offset += segment->Length)
         {
-            if (segment->objectID != recorder) continue;
+            if (segment->objectID >> 28 != 1) continue;
 
             var data = segment->Data;
             switch (segment->dataLength)
             {
                 case playerSpawnLength:
-                    recorderJob = data[playerSpawnJob];
+                    GetPlayer(segment->objectID).Job = data[playerSpawnJob];
                     break;
-                case selfUpdateLength when *(ushort*)data == limitGaugeCategory && *(uint*)(data + 12) > 0:
+                case selfUpdateLength when segment->objectID == recorderID && *(ushort*)data == limitGaugeCategory && *(uint*)(data + 12) > 0:
                     limitGauge.Add((segment->ms, *(uint*)(data + 8), *(uint*)(data + 12)));
                     break;
                 case castLength when data[2] == 1 && *(ushort*)data == *(uint*)(data + 4) && *(float*)(data + 8) is > 0 and <= 10:
-                    casts[*(uint*)(data + 4)] = segment->ms;
+                    GetPlayer(segment->objectID).Casts[*(uint*)(data + 4)] = segment->ms;
                     break;
                 case 120 or 632 or 1208 or 1784 or 2360: // Depends on the number of targets
                     var id = *(uint*)(data + 8);
@@ -106,36 +145,120 @@ public static unsafe class ReplayHotbars
                     if (sheet.GetRowOrDefault(id) is not { IsPvP: true } action) break;
 
                     // Cooldowns start with the cast
+                    var player = GetPlayer(segment->objectID);
                     var ms = segment->ms;
-                    if (casts.Remove(id, out var castMS) && action.Cast100ms > 0 && ms - castMS < 10_000)
+                    if (player.Casts.Remove(id, out var castMS) && action.Cast100ms > 0 && ms - castMS < 10_000)
                         ms = castMS;
 
-                    actions.Add((segment->ms, id));
-                    AddUse(action, ms);
+                    AddUse(player, action, ms);
+                    if (action.Icon != effectIcon && Array.IndexOf(effectActions, id) < 0)
+                        player.Actions.Add((segment->ms, id));
                     break;
             }
         }
 
-        LoadJobActions();
-        DalamudApi.LogInfo($"Replay hotbars: recording player found, job {recorderJob}, {actions.Count} actions used, {limitGauge.Count} limit gauge updates, {jobActions.Count} job actions");
+        foreach (var player in players.Values)
+            LoadButtons(player);
+
+        if (players.TryGetValue(recorderID, out recorder) && recorder.Job == 0)
+            recorder = null;
+
+        DalamudApi.LogInfo($"Replay hotbars: {players.Count} players found, "
+            + (recorder != null ? $"recording player's job {recorder.Job}, {recorder.Actions.Count} actions used, {limitGauge.Count} limit gauge updates, {recorder.Buttons.Count} job actions" : "the recording player was not found"));
     }
 
-    private static void LoadJobActions()
+    private static Player GetPlayer(uint id)
     {
-        foreach (var route in DalamudApi.DataManager.GetExcelSheet<ActionComboRoute>())
+        if (!players.TryGetValue(id, out var player))
+            players[id] = player = new Player();
+        return player;
+    }
+
+    // Which actions turn into another, and when
+    private static void LoadReplacements()
+    {
+        if (replacements.Count > 0) return;
+
+        foreach (var rows in DalamudApi.DataManager.GetSubrowExcelSheet<ReplaceAction>())
         {
-            if (route.Action[0].ValueNullable is { IsPvP: true } first && first.ClassJob.RowId == recorderJob)
-                jobActions.Add((route.RowId, first.RowId));
+            foreach (var row in rows)
+            {
+                if (row.Action.ValueNullable is not { IsPvP: true }) continue;
+
+                int[] types = [ row.Type1, row.Type2, row.Type3, row.Type4 ];
+                uint[] parameters = [ row.Param1.RowId, row.Param2.RowId, row.Param3.RowId, row.Param4.RowId ];
+                var list = replacements[row.Action.RowId] = [];
+                for (var i = 0; i < types.Length; i++)
+                {
+                    if (row.ReplaceActions[i].RowId != 0)
+                        list.Add((row.ReplaceActions[i].RowId, types[i], parameters[i]));
+                }
+            }
         }
 
-        foreach (var action in DalamudApi.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>())
+        foreach (var route in DalamudApi.DataManager.GetExcelSheet<ActionComboRoute>())
         {
-            if (!action.IsPvP || !action.IsPlayerAction || action.ClassJob.RowId != recorderJob || jobActions.Exists(a => a.action == action.RowId)) continue;
-            jobActions.Add((0, action.RowId));
+            var shared = new HashSet<uint>();
+            foreach (var step in route.Action)
+            {
+                if (!replacements.TryGetValue(step.RowId, out var list)) continue;
+                foreach (var (action, _, _) in list)
+                {
+                    if (!shared.Contains(action) && comboReplacements.TryAdd((route.RowId, action), step.RowId)) continue;
+                    comboReplacements.Remove((route.RowId, action));
+                    shared.Add(action);
+                }
+            }
+        }
+    }
+
+    private static void LoadButtons(Player player)
+    {
+        if (player.Job == 0) return;
+
+        var sheet = DalamudApi.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>();
+        var routes = DalamudApi.DataManager.GetExcelSheet<ActionComboRoute>();
+        foreach (var route in routes)
+        {
+            if (route.Action[0].ValueNullable is { IsPvP: true } first && first.ClassJob.RowId == player.Job)
+                player.Buttons.Add(new Button { Route = route.RowId, Action = first.RowId });
+        }
+
+        foreach (var action in sheet)
+        {
+            if (!action.IsPvP || !action.IsPlayerAction || action.ClassJob.RowId != player.Job || player.Buttons.Exists(button => button.Action == action.RowId)) continue;
+            player.Buttons.Add(new Button { Action = action.RowId });
         }
 
         foreach (var id in commonActions)
-            jobActions.Add((0, id));
+            player.Buttons.Add(new Button { Action = id });
+
+        var buttons = new Dictionary<uint, Button>();
+        foreach (var use in player.Actions)
+        {
+            if (!buttons.TryGetValue(use.action, out var button))
+                buttons[use.action] = button = FindButton(use.action);
+            button?.Uses.Add(use);
+        }
+
+        Button FindButton(uint id)
+        {
+            var original = otherReplacements.GetValueOrDefault(id, id);
+            var group = sheet.GetRow(id).CooldownGroup;
+            return player.Buttons.Find(button => HasAction(button, action => action == original))
+                ?? player.Buttons.Find(button => HasAction(button, action => replacements.TryGetValue(action, out var list) && list.Exists(replacement => replacement.action == id)))
+                ?? player.Buttons.Find(button => group is not 0 and not globalCooldownGroup && sheet.GetRow(button.Action).CooldownGroup == group);
+        }
+
+        bool HasAction(Button button, Predicate<uint> predicate)
+        {
+            if (button.Route == 0) return predicate(button.Action);
+            foreach (var step in routes.GetRow(button.Route).Action)
+            {
+                if (step.RowId != 0 && predicate(step.RowId)) return true;
+            }
+            return false;
+        }
     }
 
     // Director updates are only sent to the recording player
@@ -150,21 +273,21 @@ public static unsafe class ReplayHotbars
         return 0;
     }
 
-    private static void AddUse(Lumina.Excel.Sheets.Action action, uint ms)
+    private static void AddUse(Player player, Lumina.Excel.Sheets.Action action, uint ms)
     {
         if (action.CooldownGroup is not 0 and not globalCooldownGroup)
-            AddUse(action.CooldownGroup, ms, action.Recast100ms * 100, Math.Max((int)action.MaxCharges, 1));
+            AddUse(player, action.CooldownGroup, ms, action.Recast100ms * 100, Math.Max((int)action.MaxCharges, 1));
 
         if (action.CooldownGroup == globalCooldownGroup)
-            AddUse(globalCooldownGroup, ms, action.Recast100ms * 100, 1);
+            AddUse(player, globalCooldownGroup, ms, action.Recast100ms * 100, 1);
         else if (action.AdditionalCooldownGroup == globalCooldownGroup)
-            AddUse(globalCooldownGroup, ms, globalCooldownMS, 1);
+            AddUse(player, globalCooldownGroup, ms, globalCooldownMS, 1);
     }
 
-    private static void AddUse(byte group, uint ms, int recastMS, int charges)
+    private static void AddUse(Player player, byte group, uint ms, int recastMS, int charges)
     {
-        if (!cooldowns.TryGetValue(group, out var uses))
-            cooldowns[group] = uses = [];
+        if (!player.Cooldowns.TryGetValue(group, out var uses))
+            player.Cooldowns[group] = uses = [];
 
         var readyMS = (long)ms;
         if (uses.Count > 0)
@@ -178,10 +301,10 @@ public static unsafe class ReplayHotbars
         uses.Add(new Use(ms, Math.Max(readyMS, ms) + recastMS, recastMS, charges));
     }
 
-    private static bool TryGetCooldown(byte group, uint ms, out float remaining, out float recast, out int charges)
+    private static bool TryGetCooldown(Player player, byte group, uint ms, out float remaining, out float recast, out int charges)
     {
         remaining = recast = charges = 0;
-        if (!cooldowns.TryGetValue(group, out var uses)) return false;
+        if (!player.Cooldowns.TryGetValue(group, out var uses)) return false;
 
         var i = uses.FindLastIndex(use => use.MS <= ms);
         if (i < 0 || uses[i].ReadyMS <= ms) return false;
@@ -207,7 +330,7 @@ public static unsafe class ReplayHotbars
         for (uint bar = 0; bar < barCount; bar++)
         {
             var isShared = (module->HotbarShareStateBitmask[(int)bar / 8] & 1 << (int)bar % 8) != 0;
-            var group = module->GetPvPSavedHotbarIndexForClassJobId(isShared ? 0 : recorderJob, true);
+            var group = module->GetPvPSavedHotbarIndexForClassJobId(isShared ? 0 : recorder.Job, true);
 
             for (uint i = 0; i < slotCount; i++)
             {
@@ -241,14 +364,25 @@ public static unsafe class ReplayHotbars
 
     public static void Draw()
     {
-        if (recorderJob == 0) return;
+        if (players.Count == 0) return;
 
-        if (!ARealmRecorded.Config.EnableHotbars)
-        {
-            LogStatus("turned off in the settings");
-            return;
-        }
+        var ms = (uint)Math.Max(Common.ContentsReplayModule->seek.ToMilliseconds(), 0);
+        var status = new StringBuilder();
+        usedAreas.Clear();
 
+        if (recorder == null)
+            status.Append("the recording player was not found");
+        else if (!ARealmRecorded.Config.EnableHotbars)
+            status.Append("turned off in the settings");
+        else
+            DrawHotbars(status, ms);
+
+        DrawAbilities(status, ms);
+        LogStatus(status.ToString());
+    }
+
+    private static void DrawHotbars(StringBuilder status, uint ms)
+    {
         if (slots == null)
             LoadSlots();
 
@@ -256,11 +390,10 @@ public static unsafe class ReplayHotbars
         DalamudApi.GameConfig.TryGet(UiControlOption.HotbarDisp, out uint shownBars);
         var isGamepad = DalamudApi.GameConfig.TryGet(UiConfigOption.PadMode, out uint padMode) && padMode != 0;
 
-        var ms = (uint)Math.Max(Common.ContentsReplayModule->seek.ToMilliseconds(), 0);
         var drawList = ImGui.GetBackgroundDrawList(ImGuiHelpers.MainViewport);
-        var status = new StringBuilder();
+        var bars = new StringBuilder();
         var isAnyDrawn = false;
-        usedAreas.Clear();
+        ReadStatuses(DalamudApi.ObjectTable.LocalPlayer);
 
         if (slots != null)
         {
@@ -269,7 +402,7 @@ public static unsafe class ReplayHotbars
                 if ((shownBars & 1 << i) == 0) continue;
 
                 var hasLayout = TryGetLayout(i == 0 ? "_ActionBar" : $"_ActionBar{i:00}", out var layout);
-                status.Append($", hotbar {i + 1} ({filledSlots[i]} slots, {(hasLayout ? "HUD layout" : "default position")})");
+                bars.Append($", hotbar {i + 1} ({filledSlots[i]} slots, {(hasLayout ? "HUD layout" : "default position")})");
                 if (filledSlots[i] == 0) continue;
 
                 DrawHotbar(drawList, i, hasLayout ? layout : null, ms);
@@ -277,14 +410,14 @@ public static unsafe class ReplayHotbars
             }
 
             if (isGamepad)
-                isAnyDrawn |= DrawCrossHotbars(drawList, status, ms);
+                isAnyDrawn |= DrawCrossHotbars(drawList, bars, ms);
         }
 
         if (!isAnyDrawn)
             DrawJobActions(ms);
 
-        LogStatus($"{(isAnyDrawn ? "showing hotbars" : "showing a row of the job's actions, no hotbar to show")}, {(isGamepad ? "gamepad" : "mouse")} mode, turned on 0x{shownBars:X}, "
-            + $"saved hotbars {(slots != null ? "loaded" : "not ready")}, player {(DalamudApi.ObjectTable.LocalPlayer != null ? "found" : "not found")}, game's hotbars {CountGameHotbars()}{status}");
+        status.Append($"{(isAnyDrawn ? "showing hotbars" : "showing a row of the job's actions, no hotbar to show")}, {(isGamepad ? "gamepad" : "mouse")} mode, turned on 0x{shownBars:X}, "
+            + $"saved hotbars {(slots != null ? "loaded" : "not ready")}, player {(DalamudApi.ObjectTable.LocalPlayer != null ? "found" : "not found")}, game's hotbars {CountGameHotbars()}{bars}");
     }
 
     private static void LogStatus(string status)
@@ -528,19 +661,247 @@ public static unsafe class ReplayHotbars
         ImGui.Begin("Replay Hotbar", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav);
         var pos = ImGui.GetCursorScreenPos();
         var drawList = ImGui.GetWindowDrawList();
-        for (var i = 0; i < jobActions.Count; i++)
-        {
-            var (route, id) = jobActions[i];
-            var action = route != 0 ? GetComboAction(route, ms) : GetAdjustedAction(id);
-            DrawIcon(drawList, HotbarSlotType.Action, action, 0, pos + new Vector2(i * (size.X + spacing), 0), size, ms);
-        }
-        ImGui.Dummy(new Vector2(jobActions.Count * (size.X + spacing), size.Y));
+        for (var i = 0; i < recorder.Buttons.Count; i++)
+            DrawIcon(drawList, recorder, HotbarSlotType.Action, GetButtonAction(recorder, recorder.Buttons[i], ms), 0, pos + new Vector2(i * (size.X + spacing), 0), size, ms);
+        var rowSize = new Vector2(recorder.Buttons.Count * (size.X + spacing), size.Y);
+        ImGui.Dummy(rowSize);
         ImGui.End();
+        usedAreas.Add((pos, pos + rowSize));
     }
 
-    // Some actions turn into another while the player has a status
-    private static uint GetAdjustedAction(uint id) =>
-        DalamudApi.ObjectTable.LocalPlayer != null ? ActionManager.Instance()->GetAdjustedActionId(id) : id;
+    // For the player that is targeted, or else the recording player
+    private static void DrawAbilities(StringBuilder status, uint ms)
+    {
+        AddPlaybackArea();
+
+        var target = (DalamudApi.TargetManager.Target ?? DalamudApi.TargetManager.FocusTarget) as IPlayerCharacter;
+        var player = recorder;
+        if (target != null && target.EntityId != DalamudApi.ObjectTable.LocalPlayer?.EntityId && players.TryGetValue(target.EntityId, out var other) && other.Job != 0)
+            player = other;
+        if (player == null) return;
+
+        var config = ARealmRecorded.Config;
+        var scale = AtkUnitBase.GetGlobalUIScale();
+        var recentSize = new Vector2(recentCount * 42, 40) * scale;
+        var isRecentMoved = config.RecentAbilitiesX >= 0;
+        if (config.EnableRecentAbilities && isRecentMoved)
+            AddUsedArea(ClampToScreen(new Vector2(config.RecentAbilitiesX - recentSize.X, config.RecentAbilitiesY), recentSize), recentSize);
+
+        if (player != recorder)
+        {
+            status.Append($", clicked player's job {player.Job}, {(config.EnableTargetAbilities ? $"{player.Buttons.Count} icons" : "turned off")}");
+            if (config.EnableTargetAbilities)
+                DrawTargetAbilities(target, player, scale, ms);
+        }
+
+        status.Append($", recent abilities {(config.EnableRecentAbilities ? "on" : "off")}");
+        if (config.EnableRecentAbilities)
+            DrawRecentAbilities(player, isRecentMoved, recentSize, scale, ms);
+    }
+
+    private static void DrawTargetAbilities(IPlayerCharacter target, Player player, float scale, uint ms)
+    {
+        ReadStatuses(target);
+
+        var iconSpacing = 46 * scale;
+        var size = new Vector2((player.Buttons.Count + 1) * iconSpacing, iconSize * scale); // The first one is the job
+        var config = ARealmRecorded.Config;
+        var pos = config.TargetAbilitiesX >= 0 ? ClampToScreen(new Vector2(config.TargetAbilitiesX, config.TargetAbilitiesY), size) : GetFreeSpace(size, scale);
+        AddUsedArea(pos, size);
+
+        var drawList = BeginDragWindow("Replay Target Abilities", pos, size, Vector2.Zero, ref config.TargetAbilitiesX, ref config.TargetAbilitiesY);
+        var icon = new Vector2(iconSize * scale);
+        if (DalamudApi.TextureProvider.TryGetFromGameIcon(new GameIconLookup(62100 + player.Job), out var jobTexture))
+            drawList.AddImage(jobTexture.GetWrapOrEmpty().Handle, pos, pos + icon);
+        if (!ReplayNames.TryGetName(target.EntityId, out var name))
+            name = target.Name.TextValue;
+        if (pos.X - ImGuiHelpers.MainViewport.Pos.X > 180 * scale)
+            PlaybackControlsUI.DrawGameText(drawList, name, pos + new Vector2(-6, 14) * scale, 16 * scale, scale, 1);
+        else // No space on the left
+            PlaybackControlsUI.DrawGameText(drawList, name, pos + new Vector2(0, -20) * scale, 16 * scale, scale, 0);
+
+        for (var i = 0; i < player.Buttons.Count; i++)
+        {
+            var button = player.Buttons[i];
+            var iconPos = pos + new Vector2((i + 1) * iconSpacing, 0);
+            var last = button.Uses.FindLastIndex(use => use.ms <= ms);
+            if (last < 0 || ms - button.Uses[last].ms >= litMS)
+            {
+                DrawIcon(drawList, player, HotbarSlotType.Action, GetButtonAction(player, button, ms), 0, iconPos, icon, ms);
+                continue;
+            }
+
+            // Lit with the action that was used, which can already have turned into the next one
+            DrawTexture(drawList, button.Uses[last].action, iconPos, icon, 1);
+            var light = 1 - (float)(ms - button.Uses[last].ms) / litMS;
+            drawList.AddRectFilled(iconPos, iconPos + icon, GetAlpha(0.5f * light) | 0xFFFFFF, icon.X * 0.1f);
+            drawList.AddRect(iconPos, iconPos + icon, GetAlpha(0.4f + 0.6f * light) | 0xFFD080, icon.X * 0.1f, ImDrawFlags.None, 3 * scale);
+        }
+        EndDragWindow();
+    }
+
+    // Everything here only depends on the playback time, so it's also right after rewinding and at any speed
+    private static void DrawRecentAbilities(Player player, bool isMoved, Vector2 size, float scale, uint ms)
+    {
+        var config = ARealmRecorded.Config;
+        var pos = isMoved ? ClampToScreen(new Vector2(config.RecentAbilitiesX - size.X, config.RecentAbilitiesY), size) : GetFreeSpace(size, scale);
+        var icon = new Vector2(size.Y);
+        var spacing = size.X / recentCount;
+        var right = pos.X + size.X;
+
+        // Each new action moves the older ones to the left
+        var first = player.Actions.FindLastIndex(use => use.ms <= ms);
+        var shift = 0f;
+        var icons = new List<(uint action, float x, float alpha)>();
+        for (var i = first; i >= 0 && ms - player.Actions[i].ms < recentMS && shift < recentCount; i--)
+        {
+            var age = ms - player.Actions[i].ms;
+            var slide = MathF.Min((float)age / recentSlideMS, 1);
+            shift += slide * (2 - slide);
+            var alpha = MathF.Min(MathF.Min(slide, (float)(recentMS - age) / recentFadeMS), recentCount + 1 - shift);
+            icons.Add((player.Actions[i].action, right - shift * spacing, Math.Clamp(alpha, 0, 1)));
+        }
+
+        const string window = "Replay Recent Abilities";
+        if (icons.Count == 0 && draggedWindow != window) return;
+
+        // Only as big as the icons in it, so that it doesn't block clicks on players
+        var left = icons.Count > 0 ? MathF.Min(icons[^1].x, right - icon.X) : right - icon.X;
+        var drawList = BeginDragWindow(window, new Vector2(left, pos.Y), new Vector2(right - left, size.Y), new Vector2(right - left, 0), ref config.RecentAbilitiesX, ref config.RecentAbilitiesY);
+        foreach (var (action, x, alpha) in icons)
+            DrawTexture(drawList, action, new Vector2(x, pos.Y), icon, alpha);
+        EndDragWindow();
+    }
+
+    private static uint GetAlpha(float alpha) => (uint)(alpha * 255) << 24;
+
+    private static void DrawTexture(ImDrawListPtr drawList, uint action, Vector2 pos, Vector2 size, float alpha)
+    {
+        var icon = DalamudApi.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>().GetRowOrDefault(action)?.Icon ?? 0;
+        if (icon == 0 || !DalamudApi.TextureProvider.TryGetFromGameIcon(new GameIconLookup(icon), out var texture)) return;
+        drawList.AddImageRounded(texture.GetWrapOrEmpty().Handle, pos, pos + size, Vector2.Zero, Vector2.One, GetAlpha(alpha) | 0xFFFFFF, size.X * 0.1f);
+    }
+
+    // An invisible button takes the clicks, so dragging doesn't also click on what is behind it
+    private static ImDrawListPtr BeginDragWindow(string name, Vector2 pos, Vector2 size, Vector2 savedCorner, ref int savedX, ref int savedY)
+    {
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowMinSize, Vector2.One);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
+        ImGuiHelpers.ForceNextWindowMainViewport();
+        ImGui.SetNextWindowPos(pos);
+        ImGui.SetNextWindowSize(size);
+        ImGui.Begin(name, ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav);
+        ImGui.InvisibleButton("Drag", size);
+
+        if (ImGui.IsItemActivated())
+        {
+            draggedWindow = name;
+            isDragged = false;
+            dragOffset = pos + savedCorner - ImGui.GetMousePos();
+        }
+
+        if (draggedWindow == name)
+        {
+            if (ImGui.IsMouseDragging(ImGuiMouseButton.Left))
+            {
+                var saved = Vector2.Max(ImGui.GetMousePos() + dragOffset - ImGuiHelpers.MainViewport.Pos, Vector2.Zero);
+                savedX = (int)saved.X;
+                savedY = (int)saved.Y;
+                isDragged = true;
+            }
+            else if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
+            {
+                draggedWindow = null;
+                if (isDragged)
+                    ARealmRecorded.Config.Save();
+            }
+        }
+
+        var drawList = ImGui.GetWindowDrawList();
+        drawList.PushClipRectFullScreen();
+        return drawList;
+    }
+
+    private static void EndDragWindow()
+    {
+        ImGui.GetWindowDrawList().PopClipRect();
+        ImGui.End();
+        ImGui.PopStyleVar(3);
+    }
+
+    private static void AddUsedArea(Vector2 pos, Vector2 size) => usedAreas.Add((pos, pos + size));
+
+    // The game's playback window and the buttons above it
+    private static void AddPlaybackArea()
+    {
+        var addon = (AtkUnitBase*)DalamudApi.GameGui.GetAddonByName("ContentsReplayPlayer").Address;
+        if (addon == null || !addon->IsVisible || addon->RootNode == null) return;
+
+        var pos = new Vector2(addon->X, addon->Y) + ImGuiHelpers.MainViewport.Pos;
+        var buttons = new Vector2(0, 40 * ImGuiHelpers.GlobalScale);
+        AddUsedArea(pos - buttons, new Vector2(addon->RootNode->GetWidth(), addon->RootNode->GetHeight()) * addon->Scale + buttons);
+    }
+
+    // Positions are saved relative to the screen
+    private static Vector2 ClampToScreen(Vector2 pos, Vector2 size) =>
+        ImGuiHelpers.MainViewport.Pos + Vector2.Clamp(pos, Vector2.Zero, Vector2.Max(ImGuiHelpers.MainViewport.Size - size, Vector2.Zero));
+
+    // In the middle of the screen, just above the lowest hotbar there
+    private static Vector2 GetFreeSpace(Vector2 size, float scale)
+    {
+        var screenPos = ImGuiHelpers.MainViewport.Pos;
+        var screenSize = ImGuiHelpers.MainViewport.Size;
+        var gap = 8 * scale;
+        var start = screenPos + new Vector2((screenSize.X - size.X) / 2, screenSize.Y - size.Y - 100 * scale);
+
+        var lowest = 0f;
+        foreach (var (min, max) in usedAreas)
+        {
+            if (min.X < start.X + size.X && max.X > start.X && min.Y > screenPos.Y + screenSize.Y / 2)
+                lowest = MathF.Max(lowest, min.Y);
+        }
+        if (lowest > 0)
+            start.Y = lowest - size.Y - gap;
+
+        for (var pos = start; pos.Y >= screenPos.Y; pos.Y -= gap)
+        {
+            if (!IsAreaUsed((pos, pos + size), 0)) return pos;
+        }
+        return start;
+    }
+
+    private static void ReadStatuses(IPlayerCharacter player)
+    {
+        statuses.Clear();
+        if (player == null) return;
+        foreach (var status in player.StatusList)
+            statuses.Add(status.StatusId);
+    }
+
+    private static uint GetButtonAction(Player player, Button button, uint ms) =>
+        GetReplacement(player, button.Route != 0 ? GetComboAction(player, button.Route, ms) : button.Action, ms);
+
+    // What an action has turned into, the ones with other conditions stay the original action
+    private static uint GetReplacement(Player player, uint id, uint ms)
+    {
+        const int status = 2, targetStatus = 12, combo = 8, pvpCombo = 10;
+        if (!replacements.TryGetValue(id, out var list)) return id;
+
+        foreach (var (action, type, param) in list)
+        {
+            if (type is status or targetStatus && statuses.Contains(param)) return action;
+        }
+
+        if (!list.Exists(replacement => replacement.type is combo or pvpCombo)) return id;
+        for (var i = player.Actions.FindLastIndex(use => use.ms <= ms); i >= 0 && ms - player.Actions[i].ms < comboMS; i--)
+        {
+            var last = player.Actions[i].action == id ? -1 : list.FindIndex(replacement => replacement.action == player.Actions[i].action);
+            if (last < 0 && player.Actions[i].action != id) continue;
+            return last + 1 < list.Count && list[last + 1].type is combo or pvpCombo ? list[last + 1].action : id;
+        }
+        return id;
+    }
 
     private static void DrawSlot(ImDrawListPtr drawList, HotbarSlot* slot, Vector2 pos, Vector2 size, uint ms)
     {
@@ -553,16 +914,16 @@ public static unsafe class ReplayHotbars
         if (DalamudApi.ObjectTable.LocalPlayer != null)
             RaptureHotbarModule.GetSlotAppearance(&type, &id, &param, Common.UIModule->GetRaptureHotbarModule(), slot);
 
-        if (slot->CommandType == HotbarSlotType.PvPCombo && GetComboAction(slot->CommandId, ms) is var comboAction and not 0)
+        if (slot->CommandType == HotbarSlotType.PvPCombo && GetComboAction(recorder, slot->CommandId, ms) is var comboAction and not 0)
         {
             type = HotbarSlotType.Action;
-            id = comboAction;
+            id = GetReplacement(recorder, comboAction, ms);
         }
 
-        DrawIcon(drawList, type, id, type != HotbarSlotType.Action ? slot->GetIconIdForSlot(type, id) : 0, pos, size, ms);
+        DrawIcon(drawList, recorder, type, id, type != HotbarSlotType.Action ? slot->GetIconIdForSlot(type, id) : 0, pos, size, ms);
     }
 
-    private static void DrawIcon(ImDrawListPtr drawList, HotbarSlotType type, uint id, int iconID, Vector2 pos, Vector2 size, uint ms)
+    private static void DrawIcon(ImDrawListPtr drawList, Player player, HotbarSlotType type, uint id, int iconID, Vector2 pos, Vector2 size, uint ms)
     {
         var isLimitBreak = type == HotbarSlotType.GeneralAction && id == limitBreakGeneralAction;
         if (type == HotbarSlotType.GeneralAction && id == sprintGeneralAction)
@@ -584,25 +945,29 @@ public static unsafe class ReplayHotbars
         {
             isLimitBreak = action.Value.ActionCategory.RowId == limitBreakCategory && action.Value.IsPlayerAction;
             if (!isLimitBreak)
-                DrawCooldown(drawList, action.Value, pos, size, ms);
+                DrawCooldown(drawList, player, action.Value, pos, size, ms);
         }
 
-        if (isLimitBreak)
+        if (!isLimitBreak) return;
+        if (player == recorder)
             DrawLimitGauge(drawList, pos, size, ms);
+        else
+            drawList.AddRectFilled(pos, pos + size, 0xB0000000, size.X * 0.1f); // Unknown for other players, only lit when it's used
     }
 
-    private static void DrawCooldown(ImDrawListPtr drawList, Lumina.Excel.Sheets.Action action, Vector2 pos, Vector2 size, uint ms)
+    private static void DrawCooldown(ImDrawListPtr drawList, Player player, Lumina.Excel.Sheets.Action action, Vector2 pos, Vector2 size, uint ms)
     {
         var charges = Math.Max((int)action.MaxCharges, 1);
         var isUsable = true;
-        if (action.CooldownGroup is not 0 and not globalCooldownGroup && TryGetCooldown(action.CooldownGroup, ms, out var remaining, out var recast, out charges))
+        if (action.CooldownGroup is not 0 and not globalCooldownGroup && TryGetCooldown(player, action.CooldownGroup, ms, out var remaining, out var recast, out var chargesLeft))
         {
+            charges = chargesLeft;
             isUsable = charges > 0;
             DrawSweep(drawList, pos, size, remaining / recast, isUsable ? 0x50000000 : 0xB0000000);
             DrawText(drawList, MathF.Ceiling(remaining).ToString("0"), pos + size / 2, size.Y * 0.5f, 0.5f);
         }
 
-        if (isUsable && (action.CooldownGroup == globalCooldownGroup || action.AdditionalCooldownGroup == globalCooldownGroup) && TryGetCooldown(globalCooldownGroup, ms, out remaining, out recast, out _))
+        if (isUsable && (action.CooldownGroup == globalCooldownGroup || action.AdditionalCooldownGroup == globalCooldownGroup) && TryGetCooldown(player, globalCooldownGroup, ms, out remaining, out recast, out _))
             DrawSweep(drawList, pos, size, remaining / recast, 0x90000000);
 
         if (action.MaxCharges > 1)
@@ -620,16 +985,16 @@ public static unsafe class ReplayHotbars
     }
 
     // The next action of a combo that is on a single button
-    private static uint GetComboAction(uint route, uint ms)
+    private static uint GetComboAction(Player player, uint route, uint ms)
     {
-        const uint comboMS = 15_000;
         if (DalamudApi.DataManager.GetExcelSheet<ActionComboRoute>().GetRowOrDefault(route) is not { } row) return 0;
 
-        for (var i = actions.FindLastIndex(use => use.ms <= ms); i >= 0 && ms - actions[i].ms < comboMS; i--)
+        for (var i = player.Actions.FindLastIndex(use => use.ms <= ms); i >= 0 && ms - player.Actions[i].ms < comboMS; i--)
         {
+            var action = comboReplacements.GetValueOrDefault((route, player.Actions[i].action), player.Actions[i].action);
             for (var j = 0; j < row.Action.Count; j++)
             {
-                if (row.Action[j].RowId != actions[i].action) continue;
+                if (row.Action[j].RowId != action) continue;
                 return j + 1 < row.Action.Count && row.Action[j + 1].RowId != 0 ? row.Action[j + 1].RowId : row.Action[0].RowId;
             }
         }
@@ -675,11 +1040,10 @@ public static unsafe class ReplayHotbars
     public static void Clear()
     {
         FreeSlots();
-        cooldowns.Clear();
-        actions.Clear();
+        players.Clear();
+        recorder = null;
         limitGauge.Clear();
-        jobActions.Clear();
-        recorderJob = 0;
+        draggedWindow = null;
         lastStatus = null;
     }
 }

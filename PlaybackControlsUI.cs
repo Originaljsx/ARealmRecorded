@@ -300,15 +300,15 @@ public static unsafe class PlaybackControlsUI
         ImGui.PopStyleVar(3);
     }
 
-    // White with a blue glow like the game's own text, the position is the middle of its top edge
-    public static void DrawGameText(ImDrawListPtr drawList, string text, Vector2 pos, float fontSize, float scale)
+    // White with a blue glow like the game's own text, the position is on its top edge
+    public static void DrawGameText(ImDrawListPtr drawList, string text, Vector2 pos, float fontSize, float scale, float alignment = 0.5f)
     {
         if (!gameFont.Available) return;
 
         using var _ = gameFont.Push();
         var font = ImGui.GetFont();
         var textSize = ImGui.CalcTextSize(text) * (fontSize / ImGui.GetFontSize());
-        var textPos = pos - new Vector2(textSize.X / 2, 0);
+        var textPos = pos - new Vector2(textSize.X * alignment, 0);
         for (var i = 0; i < 8; i++)
         {
             var (sin, cos) = MathF.SinCos(i * MathF.Tau / 8);
@@ -343,6 +343,8 @@ public static unsafe class PlaybackControlsUI
         }
 
         save |= ImGui.Checkbox("Show Hotbars (Crystalline Conflict)", ref ARealmRecorded.Config.EnableHotbars);
+        save |= ImGui.Checkbox("Show Abilities of the Clicked Player (Crystalline Conflict)", ref ARealmRecorded.Config.EnableTargetAbilities);
+        save |= ImGui.Checkbox("Show Recent Abilities (Crystalline Conflict)", ref ARealmRecorded.Config.EnableRecentAbilities);
 
         save |= ImGui.SliderFloat("Loading Speed", ref ARealmRecorded.Config.MaxSeekDelta, 100, 2000, "%.f%%");
         if (ImGui.IsItemHovered())
