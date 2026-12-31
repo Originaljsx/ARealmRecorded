@@ -364,6 +364,10 @@ public static unsafe class ReplayListUI
         if (save)
             ARealmRecorded.Config.Save();
 
+        if (ImGui.Button("Open ccstats"))
+            global::Hypostasis.Util.StartProcess("https://ccstats.vercel.app");
+        ImGuiEx.SetItemTooltip("Crystalline Conflict stats and match history, in your browser.");
+
         ImGui.EndChild();
     }
 

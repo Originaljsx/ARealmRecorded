@@ -9,6 +9,7 @@ using System.Text.RegularExpressions;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Game.Config;
 using Dalamud.Hooking;
+using FFXIVClientStructs.FFXIV.Client.Enums;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using Hypostasis.Game.Structures;
@@ -37,6 +38,11 @@ public static unsafe class Game
     private static bool wasRecording = false;
 
     private static readonly HashSet<uint> whitelistedContentTypes = [ 1, 2, 3, 4, 5, 9, 28, 29, 30, 37, 39 ]; // 22 Event, 26 Eureka, 27 Carnivale
+
+    // Every PvP duty is content type 6, so Crystalline Conflict is told apart by territory
+    private static bool IsCrystallineConflict(Lumina.Excel.Sheets.ContentFinderCondition contentFinderCondition) =>
+        (TerritoryIntendedUse)(contentFinderCondition.TerritoryType.ValueNullable?.TerritoryIntendedUse.RowId ?? 0)
+            is TerritoryIntendedUse.CrystallineConflict or TerritoryIntendedUse.CrystallineConflictCustomMatch;
 
     private static readonly AsmPatch alwaysRecordPatch = new("24 06 3C 02 75 29", [ 0xEB, 0x25 ], true);
     private static readonly AsmPatch removeRecordReadyToastPatch = new("BA CB 07 00 00 48 8B CF E8", [ 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 ], true);
@@ -79,7 +85,7 @@ public static unsafe class Game
         if (contentFinderCondition == null) return;
 
         var contentType = contentFinderCondition.Value.ContentType.RowId;
-        if (!whitelistedContentTypes.Contains(contentType)) return;
+        if (!whitelistedContentTypes.Contains(contentType) && !IsCrystallineConflict(contentFinderCondition.Value)) return;
 
         contentsReplayModule->FixNextReplaySaveSlot();
         ContentsReplayModule.initializeRecording.Original(contentsReplayModule);

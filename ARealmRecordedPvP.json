@@ -1,16 +1,16 @@
 ﻿{
   "Author": "UnknownX",
-  "Name": "A Realm Recorded",
+  "Name": "A Realm Recorded PvP",
   "Punchline": "Allows you to use the duty recorder",
-  "Description": "Adds additional features to the duty recorder and automatically starts it in most instances.",
+  "Description": "A fork of A Realm Recorded by UnknownX that also records Crystalline Conflict. Turn off the original first, the two can't run together.",
   "IconUrl": "https://raw.githubusercontent.com/goatcorp/PluginDistD17/main/stable/ARealmRecorded/images/icon.png",
   "ImageUrls": [
     ""
   ],
-  "RepoUrl": "https://github.com/UnknownX7/ARealmRecorded",
+  "RepoUrl": "https://github.com/Originaljsx/ARealmRecorded",
   "CategoryTags": [
     "utility"
   ],
-  "InternalName": "ARealmRecorded",
+  "InternalName": "ARealmRecordedPvP",
   "AssemblyVersion": "9.9.9.9"
 }

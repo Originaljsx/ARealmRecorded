@@ -1,12 +1,20 @@
+using System;
+using System.Linq;
 using Dalamud.Game.Gui.Toast;
 using Dalamud.Game.Text.SeStringHandling;
 using Dalamud.Plugin;
 
 namespace ARealmRecorded;
 
-public class ARealmRecorded(IDalamudPluginInterface pluginInterface) : DalamudPlugin<Configuration>(pluginInterface), IDalamudPlugin
+public class ARealmRecorded(IDalamudPluginInterface pluginInterface) : DalamudPlugin<Configuration>(CheckOriginal(pluginInterface)), IDalamudPlugin
 {
-    public string Name => "A Realm Recorded";
+    public string Name => "A Realm Recorded PvP";
+
+    // Both patch the same game code
+    private static IDalamudPluginInterface CheckOriginal(IDalamudPluginInterface pluginInterface) =>
+        pluginInterface.InstalledPlugins.Any(p => p.InternalName == "ARealmRecorded" && p.IsLoaded)
+            ? throw new InvalidOperationException("Turn off the original A Realm Recorded first, the two can't run together.")
+            : pluginInterface;
 
     protected override void Initialize()
     {

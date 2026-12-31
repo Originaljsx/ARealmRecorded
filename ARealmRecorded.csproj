@@ -1,7 +1,9 @@
 <Project Sdk="Dalamud.NET.Sdk/15.0.0">
 
     <PropertyGroup>
-        <Version>1.0.3.0</Version>
+        <Version>1.0.3.1</Version>
+        <AssemblyName>ARealmRecordedPvP</AssemblyName>
+        <RootNamespace>ARealmRecorded</RootNamespace>
         <Nullable>disable</Nullable>
         <AppendPlatformToOutputPath>false</AppendPlatformToOutputPath>
     </PropertyGroup>
