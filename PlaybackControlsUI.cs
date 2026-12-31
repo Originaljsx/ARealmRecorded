@@ -28,6 +28,8 @@ public static unsafe class PlaybackControlsUI
 
     public static void Draw()
     {
+        PlaybackWindow.Update();
+
         if (DalamudApi.GameGui.GameUiHidden || DalamudApi.Condition[ConditionFlag.WatchingCutscene]) return;
 
         if (!Common.ContentsReplayModule->InPlayback)
@@ -187,9 +189,9 @@ public static unsafe class PlaybackControlsUI
                 if (hoveredPercent is >= 0.0f and <= 1.0f)
                 {
                     var hoveredTime = new TimeSpan(0, 0, 0, 0, (int)Math.Min(Math.Max((int)((nextStartChapterMS - lastStartChapterMS - restartDelayMS) * hoveredPercent), 0), nextStartChapterMS - lastStartChapterMS));
-                    ImGui.SetTooltip(hoveredTime.ToString("hh':'mm':'ss"));
+                    ImGui.SetTooltip(hoveredTime.ToString("hh':'mm':'ss") + (Game.IsCrystallineConflict(Common.ContentsReplayModule->replayHeader.contentID) ? "\nShift + click to reload the arena if something looks wrong" : string.Empty));
                     if (ImGui.IsMouseClicked(ImGuiMouseButton.Left))
-                        ReplayManager.SeekToTime((uint)hoveredTime.TotalMilliseconds + lastStartChapterMS);
+                        ReplayManager.SeekToTime((uint)hoveredTime.TotalMilliseconds + lastStartChapterMS, ImGui.GetIO().KeyShift);
                     else if (ARealmRecorded.Config.EnableJumpToTime && ImGui.IsMouseClicked(ImGuiMouseButton.Right))
                         ReplayManager.JumpToTime((uint)hoveredTime.TotalMilliseconds + lastStartChapterMS);
                 }
@@ -217,6 +219,8 @@ public static unsafe class PlaybackControlsUI
         if (ImGui.Button($"{customSpeed}x"))
             Common.ContentsReplayModule->speed = customSpeed == Common.ContentsReplayModule->speed ? 1 : customSpeed;
 
+        PlaybackWindow.UpdatePanelDrag();
+
         shouldPlaybackControlHide = !ImGui.IsWindowHovered(ImGuiHoveredFlags.ChildWindows | ImGuiHoveredFlags.RectOnly);
 
         ImGui.End();
@@ -232,7 +236,7 @@ public static unsafe class PlaybackControlsUI
             save = true;
         }
 
-        save |= ImGui.Checkbox("Enable Quick Chapter Load", ref ARealmRecorded.Config.EnableQuickLoad);
+        save |= ImGui.Checkbox("Enable Quick Seek", ref ARealmRecorded.Config.EnableQuickLoad);
 
         save |= ImGui.Checkbox("Enable Right Click to Jump to Time", ref ARealmRecorded.Config.EnableJumpToTime);
         if (ImGui.IsItemHovered())

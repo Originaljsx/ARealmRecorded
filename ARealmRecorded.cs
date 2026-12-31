@@ -41,6 +41,7 @@ public class ARealmRecorded(IDalamudPluginInterface pluginInterface) : DalamudPl
     {
         if (!disposing) return;
         DalamudApi.ToastGui.Toast -= OnToast;
+        PlaybackWindow.Dispose();
         Game.Dispose();
     }
 }

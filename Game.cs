@@ -44,6 +44,10 @@ public static unsafe class Game
         (TerritoryIntendedUse)(contentFinderCondition.TerritoryType.ValueNullable?.TerritoryIntendedUse.RowId ?? 0)
             is TerritoryIntendedUse.CrystallineConflict or TerritoryIntendedUse.CrystallineConflictCustomMatch;
 
+    public static bool IsCrystallineConflict(ushort contentID) =>
+        DalamudApi.DataManager.GetExcelSheet<Lumina.Excel.Sheets.ContentFinderCondition>().GetRowOrDefault(contentID) is { } contentFinderCondition
+        && IsCrystallineConflict(contentFinderCondition);
+
     private static readonly AsmPatch alwaysRecordPatch = new("24 06 3C 02 75 29", [ 0xEB, 0x25 ], true);
     private static readonly AsmPatch removeRecordReadyToastPatch = new("BA CB 07 00 00 48 8B CF E8", [ 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 ], true);
     private static readonly AsmPatch removeReplayableContentCheckPatch = new("F6 40 ?? 02 74 04 B0 01 EB 02 32 C0 40 84 FF", [ 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 ], true);

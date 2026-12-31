@@ -24,6 +24,9 @@ public static unsafe class ReplayManager
         contentsReplayModule->dataLoadType = 0;
         contentsReplayModule->dataOffset = 0;
 
+        if (ReplayRewind.Update(contentsReplayModule, loadedReplay) is { } reloadMS)
+            SeekToTime(reloadMS, true);
+
         if (quickLoadChapter < 2) return;
 
         var seekedTime = contentsReplayModule->chapters[seekingChapter]->ms;
@@ -71,6 +74,7 @@ public static unsafe class ReplayManager
             Marshal.FreeHGlobal((nint)loadedReplay);
 
         loadedReplay = newReplay;
+        ReplayRewind.Cancel();
         Common.ContentsReplayModule->replayHeader = loadedReplay->header;
         Common.ContentsReplayModule->chapters = loadedReplay->chapters;
         Common.ContentsReplayModule->dataLoadType = 0;
@@ -110,9 +114,15 @@ public static unsafe class ReplayManager
         JumpToTime(jumpChapter->ms > ms ? jumpChapter->ms - ms : 0);
     }
 
-    public static void SeekToTime(uint ms)
+    public static void SeekToTime(uint ms, bool reload = false)
     {
-        if (Common.ContentsReplayModule->IsLoadingChapter) return;
+        if (Common.ContentsReplayModule->IsLoadingChapter || ReplayRewind.IsPending) return;
+
+        if (!reload && ms < Common.ContentsReplayModule->seek.ToMilliseconds() && Game.IsCrystallineConflict(Common.ContentsReplayModule->replayHeader.contentID))
+        {
+            ReplayRewind.Request(ms);
+            return;
+        }
 
         var prevChapter = Common.ContentsReplayModule->chapters.FindPreviousChapterFromTime(ms);
         var segment = loadedReplay->FindNextDataSegment(ms, out var offset);
