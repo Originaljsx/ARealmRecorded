@@ -16,6 +16,7 @@ public class Configuration : PluginConfiguration, IPluginConfiguration
     public float MaxSeekDelta = 100;
     public float CustomSpeedPreset = 30;
     public bool EnableWaymarks = true;
+    public bool EnableRealNames = true;
     public int PlaybackWindowX = -1; // -1 until it has been moved
     public int PlaybackWindowY = -1;
 }

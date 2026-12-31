@@ -13,6 +13,8 @@ Records Crystalline Conflict matches with the game's own duty recorder, so you c
 
 Turn off the original A Realm Recorded first, the two can't run together.
 
+Type `/dutyrecorder` to open the list of recordings.
+
 ## Before your first match
 
 - Finish the level 70 quest Recall of Duty (Wandering Minstrel, Revenant's Toll).

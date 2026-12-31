@@ -20,10 +20,14 @@ public class ARealmRecorded(IDalamudPluginInterface pluginInterface) : DalamudPl
     {
         Game.Initialize();
         ReplayPacketManager.Initialize();
+        ReplayNames.Initialize();
         DalamudApi.ToastGui.Toast += OnToast;
     }
 
     protected override unsafe void ToggleConfig() => Common.UIModule->ExecuteMainCommand(76);
+
+    [PluginCommand("/dutyrecorder", HelpMessage = "Opens the duty recorder.")]
+    private void OnDutyRecorderCommand(string command, string argument) => ToggleConfig();
 
     protected override void Draw()
     {
@@ -42,6 +46,7 @@ public class ARealmRecorded(IDalamudPluginInterface pluginInterface) : DalamudPl
         if (!disposing) return;
         DalamudApi.ToastGui.Toast -= OnToast;
         PlaybackWindow.Dispose();
+        ReplayNames.Dispose();
         Game.Dispose();
     }
 }

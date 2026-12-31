@@ -170,6 +170,21 @@ public static unsafe class Game
         ReplayManager.OnSetChapter(contentsReplayModule, chapter);
     }
 
+    // The game reloads the arena when going to a chapter, which isn't needed in Crystalline Conflict
+    private static Bool SetChapterDetour(ContentsReplayModule* contentsReplayModule, byte chapter) =>
+        ReplayManager.IsCrystallineConflict ? ReplayManager.SeekToChapter(chapter) : ContentsReplayModule.setChapter.Original(contentsReplayModule, chapter);
+
+    private delegate Bool ChangeChapterDelegate(ContentsReplayModule* contentsReplayModule);
+    [HypostasisSignatureInjection("40 53 48 83 EC 20 F6 81 ?? ?? ?? ?? 04 48 8B D9 74 40 80 B9 ?? ?? ?? ?? 40 72 37")]
+    private static Hook<ChangeChapterDelegate> NextChapterHook;
+    private static Bool NextChapterDetour(ContentsReplayModule* contentsReplayModule) =>
+        ReplayManager.IsCrystallineConflict ? ReplayManager.SeekToNextChapter() : NextChapterHook.Original(contentsReplayModule);
+
+    [HypostasisSignatureInjection("48 89 5C 24 08 57 48 83 EC 20 F6 81 ?? ?? ?? ?? 04 48 8B F9 0F 84 ?? ?? ?? ?? 80 B9 ?? ?? ?? ?? 40")]
+    private static Hook<ChangeChapterDelegate> PreviousChapterHook;
+    private static Bool PreviousChapterDetour(ContentsReplayModule* contentsReplayModule) =>
+        ReplayManager.IsCrystallineConflict ? ReplayManager.SeekToPreviousChapter() : PreviousChapterHook.Original(contentsReplayModule);
+
     private delegate Bool ExecuteCommandDelegate(uint clientTrigger, int param1, int param2, int param3, int param4);
     [HypostasisSignatureInjection("E8 ?? ?? ?? ?? EB 5B 48 8B 47 08")]
     private static Hook<ExecuteCommandDelegate> ExecuteCommandHook;
@@ -218,6 +233,8 @@ public static unsafe class Game
 
         try
         {
+            if (addonSheetRow == 3079 && Common.ContentsReplayModule->InPlayback && ReplayEvents.GetLabel(a3 - 1) is var label && label != nint.Zero) return label;
+
             if (a3 > 64 || addonSheetRow != 3079 || !DalamudApi.PluginInterface.UiBuilder.ShouldModifyUi) return ret;
 
             // In this context, a3 is the chapter index + 1, while a7 determines the chapter type name
@@ -584,6 +601,7 @@ public static unsafe class Game
         ContentsReplayModule.playbackUpdate.CreateHook(PlaybackUpdateDetour);
         ContentsReplayModule.requestPlayback.CreateHook(RequestPlaybackDetour);
         ContentsReplayModule.receiveActorControlPacket.CreateHook(ReceiveActorControlPacketDetour);
+        ContentsReplayModule.setChapter.CreateHook(SetChapterDetour);
         ContentsReplayModule.onSetChapter.CreateHook(OnSetChapterDetour);
         ContentsReplayModule.replayPacket.CreateHook(ReplayPacketDetour);
 

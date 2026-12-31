@@ -77,6 +77,8 @@ public static unsafe class PlaybackControlsUI
             return;
         }
 
+        DrawSkipButtons(addon);
+
         using var _ = ImGuiEx.StyleVarBlock.Begin(ImGuiStyleVar.Alpha, ARealmRecorded.Config.EnablePlaybackControlHiding && shouldPlaybackControlHide && !showUnstuckButton ? 0.001f : 1);
         var addonW = addon->RootNode->GetWidth() * addon->Scale;
         var addonPadding = addon->Scale * 8;
@@ -226,6 +228,42 @@ public static unsafe class PlaybackControlsUI
         ImGui.End();
     }
 
+    // Drawn on top of the game's window, in the gaps beside the play button
+    private static void DrawSkipButtons(AtkUnitBase* addon)
+    {
+        const uint playButtonID = 14;
+        if (!addon->IsReady || !addon->IsVisible) return;
+
+        var play = addon->GetNodeById(playButtonID);
+        if (play == null || !play->IsVisible()) return;
+
+        // The button's image is 5 pixels smaller than it on each side
+        var scale = addon->Scale;
+        var size = new Vector2(22, 26) * scale;
+        var pos = new Vector2(play->ScreenX, play->ScreenY + play->GetHeight() * scale / 2 - size.Y / 2) + ImGuiHelpers.MainViewport.Pos;
+        DrawSkipButton("-5", "Go back 5 seconds.", -5_000, pos + new Vector2(4 * scale - size.X, 0), size);
+        DrawSkipButton("+5", "Skip 5 seconds.", 5_000, pos + new Vector2((play->GetWidth() - 2) * scale, 0), size);
+    }
+
+    private static void DrawSkipButton(string label, string tooltip, int ms, Vector2 pos, Vector2 size)
+    {
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowMinSize, Vector2.One);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
+        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, Vector2.Zero);
+        ImGuiHelpers.ForceNextWindowMainViewport();
+        ImGui.SetNextWindowPos(pos);
+        ImGui.SetNextWindowSize(size);
+        ImGui.Begin($"##Skip{label}", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav);
+        ImGui.SetWindowFontScale(size.Y * 0.55f / ImGui.GetFontSize());
+        if (ImGui.Button(label, size))
+            ReplayManager.Skip(ms);
+        ImGui.SetWindowFontScale(1);
+        ImGuiEx.SetItemTooltip(tooltip);
+        ImGui.End();
+        ImGui.PopStyleVar(4);
+    }
+
     private static void DrawReplaySettings()
     {
         var save = false;
@@ -236,7 +274,7 @@ public static unsafe class PlaybackControlsUI
             save = true;
         }
 
-        save |= ImGui.Checkbox("Enable Quick Seek", ref ARealmRecorded.Config.EnableQuickLoad);
+        save |= ImGui.Checkbox("Enable Quick Chapter Load", ref ARealmRecorded.Config.EnableQuickLoad);
 
         save |= ImGui.Checkbox("Enable Right Click to Jump to Time", ref ARealmRecorded.Config.EnableJumpToTime);
         if (ImGui.IsItemHovered())
@@ -244,6 +282,12 @@ public static unsafe class PlaybackControlsUI
         ImGui.SameLine();
         using (ImGuiEx.FontBlock.Begin(UiBuilder.IconFont))
             ImGui.TextColored(new Vector4(1, 1, 0, 1), FontAwesomeIcon.ExclamationTriangle.ToIconString());
+
+        if (ImGui.Checkbox("Show Real Names on Nameplates (Crystalline Conflict)", ref ARealmRecorded.Config.EnableRealNames))
+        {
+            DalamudApi.NamePlateGui.RequestRedraw();
+            save = true;
+        }
 
         save |= ImGui.SliderFloat("Loading Speed", ref ARealmRecorded.Config.MaxSeekDelta, 100, 2000, "%.f%%");
         if (ImGui.IsItemHovered())

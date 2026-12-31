@@ -1,4 +1,5 @@
-﻿using System.IO;
+﻿using System;
+using System.IO;
 using System.Runtime.InteropServices;
 using FFXIVClientStructs.FFXIV.Client.Game.Character;
 using FFXIVClientStructs.FFXIV.Client.Game.Object;
@@ -12,6 +13,15 @@ public static unsafe class ReplayManager
     private static byte quickLoadChapter;
     private static byte seekingChapter;
     private static uint seekingOffset;
+    private static uint? seekingMS;
+
+    private const int reloadDelayMS = 300; // Wait for more clicks before reloading the arena
+    private static (uint start, uint end) skipRange;
+    private static uint? skipMS;
+    private static long lastSkip;
+    private static bool pauseAfterSeek;
+
+    public static bool IsCrystallineConflict => loadedReplay != null && Common.ContentsReplayModule->InPlayback && Game.IsCrystallineConflict(Common.ContentsReplayModule->replayHeader.contentID);
 
     private static readonly AsmPatch removeProcessingLimitPatch = new("41 FF C7 48 39 43 38", [ 0x90, 0x90, 0x90 ], true);
     private static readonly AsmPatch removeProcessingLimitPatch2 = new("0F 87 ?? ?? ?? ?? 48 8B 0D ?? ?? ?? ?? 33 F6", [ 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 ]);
@@ -26,6 +36,8 @@ public static unsafe class ReplayManager
 
         if (ReplayRewind.Update(contentsReplayModule, loadedReplay) is { } reloadMS)
             SeekToTime(reloadMS, true);
+
+        UpdateSkip(contentsReplayModule);
 
         if (quickLoadChapter < 2) return;
 
@@ -57,7 +69,7 @@ public static unsafe class ReplayManager
 
     public static void OnSetChapter(ContentsReplayModule* contentsReplayModule, byte chapter)
     {
-        if (!ARealmRecorded.Config.EnableQuickLoad || chapter <= 0 || contentsReplayModule->chapters.length < 2 || contentsReplayModule->GetCurrentChapter() + 1 == chapter) return;
+        if (!ARealmRecorded.Config.EnableQuickLoad || IsCrystallineConflict || chapter <= 0 || contentsReplayModule->chapters.length < 2 || contentsReplayModule->GetCurrentChapter() + 1 == chapter) return;
         quickLoadChapter = chapter;
         seekingChapter = 0;
         DoQuickLoad();
@@ -75,6 +87,16 @@ public static unsafe class ReplayManager
 
         loadedReplay = newReplay;
         ReplayRewind.Cancel();
+        CancelSkip();
+
+        ReplayEvents.Clear();
+        ReplayNames.Clear();
+        if (Game.IsCrystallineConflict(loadedReplay->header.contentID))
+        {
+            ReplayEvents.Load(loadedReplay);
+            ReplayNames.Load(loadedReplay);
+        }
+
         Common.ContentsReplayModule->replayHeader = loadedReplay->header;
         Common.ContentsReplayModule->chapters = loadedReplay->chapters;
         Common.ContentsReplayModule->dataLoadType = 0;
@@ -88,6 +110,9 @@ public static unsafe class ReplayManager
         if (loadedReplay == null) return false;
         Marshal.FreeHGlobal((nint)loadedReplay);
         loadedReplay = null;
+        CancelSkip();
+        ReplayEvents.Clear();
+        ReplayNames.Clear();
         return true;
     }
 
@@ -114,11 +139,108 @@ public static unsafe class ReplayManager
         JumpToTime(jumpChapter->ms > ms ? jumpChapter->ms - ms : 0);
     }
 
+    // The time bar's range
+    private static (uint, uint) GetTimeRange()
+    {
+        const int restartDelayMS = 12_000;
+        var chapters = &Common.ContentsReplayModule->chapters;
+        var start = (*chapters)[Common.ContentsReplayModule->FindPreviousChapterType(2)]->ms;
+        var next = (*chapters)[Common.ContentsReplayModule->FindNextChapterType(2)]->ms;
+        var end = next > start ? next : Common.ContentsReplayModule->replayHeader.totalMS;
+        return (start, Math.Max(end, start + restartDelayMS) - restartDelayMS);
+    }
+
+    // Skips that are pressed quickly add up
+    public static void Skip(int ms)
+    {
+        if (loadedReplay == null) return;
+
+        long current;
+        if (skipMS != null)
+        {
+            current = skipMS.Value;
+        }
+        else if (seekingMS != null)
+        {
+            current = seekingMS.Value;
+        }
+        else
+        {
+            if (Common.ContentsReplayModule->IsLoadingChapter) return;
+            current = Common.ContentsReplayModule->seek.ToMilliseconds();
+            skipRange = GetTimeRange();
+        }
+
+        var target = Math.Clamp(current + ms, skipRange.start, skipRange.end);
+        if (ms > 0 ? target <= current : target >= current) return;
+
+        skipMS = (uint)target;
+        lastSkip = Environment.TickCount64;
+    }
+
+    private static void UpdateSkip(ContentsReplayModule* contentsReplayModule)
+    {
+        if (contentsReplayModule->IsLoadingChapter || ReplayRewind.IsPending || quickLoadChapter >= 2) return;
+
+        seekingMS = null;
+
+        if (pauseAfterSeek)
+        {
+            pauseAfterSeek = false;
+            contentsReplayModule->playbackControls |= 8;
+        }
+
+        if (skipMS is not { } ms) return;
+
+        var isReload = ms < contentsReplayModule->seek.ToMilliseconds() && !IsCrystallineConflict;
+        if (isReload && Environment.TickCount64 - lastSkip < reloadDelayMS) return;
+
+        skipMS = null;
+        var wasPaused = contentsReplayModule->IsPaused;
+        SeekToTime(ms);
+        pauseAfterSeek = wasPaused; // Seeking resumes playback
+    }
+
+    private static void CancelSkip()
+    {
+        seekingMS = null;
+        skipMS = null;
+        pauseAfterSeek = false;
+    }
+
+    public static bool SeekToChapter(int chapter)
+    {
+        if (Common.ContentsReplayModule->IsLoadingChapter || ReplayRewind.IsPending || chapter < 0 || chapter >= Common.ContentsReplayModule->chapters.length) return false;
+
+        CancelSkip();
+        Common.ContentsReplayModule->playbackControls &= unchecked((byte)~8); // The game resumes playback here too
+        SeekToTime(Common.ContentsReplayModule->chapters[chapter]->ms + 10); // Rounding down would count as the chapter before it
+        return true;
+    }
+
+    public static bool SeekToNextChapter() => SeekToChapter(Common.ContentsReplayModule->GetCurrentChapter() + 1);
+
+    // Same as the game, goes to the start of the current chapter if it has played for 5 seconds
+    public static bool SeekToPreviousChapter()
+    {
+        var chapters = &Common.ContentsReplayModule->chapters;
+        int chapter = Common.ContentsReplayModule->GetCurrentChapter();
+        var chapterMS = (*chapters)[chapter]->ms;
+        if (Common.ContentsReplayModule->seek.ToMilliseconds() - (int)chapterMS < 5_000)
+        {
+            while (chapter > 0 && (*chapters)[chapter]->ms == chapterMS)
+                chapter--;
+        }
+        return SeekToChapter(chapter);
+    }
+
     public static void SeekToTime(uint ms, bool reload = false)
     {
         if (Common.ContentsReplayModule->IsLoadingChapter || ReplayRewind.IsPending) return;
 
-        if (!reload && ms < Common.ContentsReplayModule->seek.ToMilliseconds() && Game.IsCrystallineConflict(Common.ContentsReplayModule->replayHeader.contentID))
+        skipRange = GetTimeRange();
+
+        if (!reload && ms < Common.ContentsReplayModule->seek.ToMilliseconds() && IsCrystallineConflict)
         {
             ReplayRewind.Request(ms);
             return;
@@ -128,8 +250,20 @@ public static unsafe class ReplayManager
         var segment = loadedReplay->FindNextDataSegment(ms, out var offset);
         if (segment == null) return;
 
+        seekingMS = ms;
         seekingOffset = offset;
         forceFastForwardPatch.Enable();
+
+        if (IsCrystallineConflict)
+        {
+            // The added events aren't places the arena can be loaded from
+            if (reload)
+                ContentsReplayModule.setChapter.Original(Common.ContentsReplayModule, 0);
+            else
+                ContentsReplayModule.onSetChapter.Original(Common.ContentsReplayModule, 0);
+            return;
+        }
+
         if (Common.ContentsReplayModule->seek.ToMilliseconds() < segment->ms && prevChapter == Common.ContentsReplayModule->GetCurrentChapter())
             ContentsReplayModule.onSetChapter.Original(Common.ContentsReplayModule, prevChapter);
         else
@@ -177,6 +311,7 @@ public static unsafe class ReplayManager
 
     public static void Dispose()
     {
+        ReplayEvents.Clear();
         if (loadedReplay == null) return;
 
         if (Common.ContentsReplayModule->InPlayback)

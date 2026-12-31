@@ -8,13 +8,9 @@ using Hypostasis.Game.Structures;
 
 namespace ARealmRecorded;
 
-// Makes the game's playback window movable and removes its chapter controls
+// Makes the game's playback window movable
 public static unsafe class PlaybackWindow
 {
-    private const uint chapterControlsID = 2; // Holds the 3 chapter controls and nothing else
-    private const uint chapterListID = 3; // The buttons beside it are 4 (next) and 5 (previous)
-    private const uint windowID = 21;
-    private static readonly uint[] windowPartIDs = [ 1, 4, 6 ]; // The nodes inside of the window that are as tall as it
     private const byte lockedFlag = 0x40; // Stops the window from being dragged
 
     private static AtkUnitBase* placedAddon;
@@ -48,7 +44,6 @@ public static unsafe class PlaybackWindow
         }
 
         addon->Flags1A3 &= unchecked((byte)~lockedFlag);
-        SetChapterControls(addon, false);
         UpdateWindowDrag(addon);
     }
 
@@ -117,68 +112,10 @@ public static unsafe class PlaybackWindow
         ARealmRecorded.Config.Save();
     }
 
-    private static void SetChapterControls(AtkUnitBase* addon, bool show)
-    {
-        var controls = addon->GetNodeById(chapterControlsID);
-        if (controls == null || controls->IsVisible() == show) return;
-
-        // Leave the window alone if a patch changed it
-        var list = GetComponent(addon->GetNodeById(chapterListID));
-        var window = GetComponent(addon->GetNodeById(windowID));
-        if (list == null || list->GetComponentType() != ComponentType.DropDownList || list->OwnerNode->AtkResNode.ParentNode != controls
-            || window == null || window->GetComponentType() != ComponentType.Window) return;
-
-        controls->ToggleVisibility(show);
-
-        // The chapter controls are the bottom row, so the window can end above them
-        var height = (short)(show ? controls->GetHeight() : -controls->GetHeight());
-        AddHeight(addon->RootNode, height);
-        AddHeight(addon->GetNodeById(windowID), height);
-        foreach (var id in windowPartIDs)
-            AddHeight(window->GetNodeById(id), height);
-
-        if (!show)
-            SkipChapterControls(addon);
-        addon->UpdateCollisionNodeList(false);
-    }
-
-    // Gamepad navigation goes through the chapter controls, connect the rows above and below them instead
-    private static void SkipChapterControls(AtkUnitBase* addon)
-    {
-        const byte play = 1, normalSpeed = 19, fastestSpeed = 21;
-
-        for (uint id = 9; id < windowID; id++)
-        {
-            var component = GetComponent(addon->GetNodeById(id));
-            if (component == null) continue;
-
-            var info = &component->CursorNavigationInfo;
-            if (info->Index == 0) continue;
-
-            var target = info->Index is >= normalSpeed and <= fastestSpeed ? play : normalSpeed;
-            if (IsChapterControl(info->UpIndex)) info->UpIndex = target;
-            if (IsChapterControl(info->DownIndex)) info->DownIndex = target;
-            if (IsChapterControl(info->LeftIndex)) info->LeftIndex = target;
-            if (IsChapterControl(info->RightIndex)) info->RightIndex = target;
-        }
-
-        static bool IsChapterControl(byte index) => index is >= 10 and <= 12;
-    }
-
-    private static void AddHeight(AtkResNode* node, short height)
-    {
-        if (node != null)
-            node->SetHeight((ushort)(node->GetHeight() + height));
-    }
-
-    private static AtkComponentBase* GetComponent(AtkResNode* node) =>
-        node != null && (ushort)node->Type >= 1000 ? ((AtkComponentNode*)node)->Component : null;
-
     public static void Dispose()
     {
         var addon = Addon;
         if (addon == null || addon != placedAddon) return;
-        SetChapterControls(addon, true);
         if (wasLocked)
             addon->Flags1A3 |= lockedFlag;
         placedAddon = null;
