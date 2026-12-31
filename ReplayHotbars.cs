@@ -463,8 +463,9 @@ public static unsafe class ReplayHotbars
             iconID = action?.Icon ?? 0;
         if (iconID <= 0) return;
 
-        var texture = DalamudApi.TextureProvider.GetFromGameIcon(new GameIconLookup((uint)iconID)).GetWrapOrEmpty();
-        drawList.AddImageRounded(texture.Handle, pos, pos + size, Vector2.Zero, Vector2.One, 0xFFFFFFFF, size.X * 0.1f);
+        // Slots can have an icon that isn't in the game's files, such as emotes
+        if (!DalamudApi.TextureProvider.TryGetFromGameIcon(new GameIconLookup((uint)iconID), out var texture)) return;
+        drawList.AddImageRounded(texture.GetWrapOrEmpty().Handle, pos, pos + size, Vector2.Zero, Vector2.One, 0xFFFFFFFF, size.X * 0.1f);
 
         if (action != null)
         {
