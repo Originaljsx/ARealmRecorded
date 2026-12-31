@@ -21,6 +21,7 @@ public class ARealmRecorded(IDalamudPluginInterface pluginInterface) : DalamudPl
         Game.Initialize();
         ReplayPacketManager.Initialize();
         ReplayNames.Initialize();
+        PlaybackControlsUI.Initialize();
         DalamudApi.ToastGui.Toast += OnToast;
     }
 
@@ -46,6 +47,7 @@ public class ARealmRecorded(IDalamudPluginInterface pluginInterface) : DalamudPl
         if (!disposing) return;
         DalamudApi.ToastGui.Toast -= OnToast;
         PlaybackWindow.Dispose();
+        PlaybackControlsUI.Dispose();
         ReplayNames.Dispose();
         Game.Dispose();
     }

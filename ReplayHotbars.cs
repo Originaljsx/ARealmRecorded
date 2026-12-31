@@ -2,26 +2,42 @@ using System;
 using System.Collections.Generic;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Text;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Game.Config;
 using Dalamud.Interface.Textures;
 using Dalamud.Interface.Utility;
-using FFXIVClientStructs.FFXIV.Client.UI;
 using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using Hypostasis.Game.Structures;
 using Lumina.Excel.Sheets;
 using HotbarSlot = FFXIVClientStructs.FFXIV.Client.UI.Misc.RaptureHotbarModule.HotbarSlot;
+using ActionManager = FFXIVClientStructs.FFXIV.Client.Game.ActionManager;
 using HotbarSlotType = FFXIVClientStructs.FFXIV.Client.UI.Misc.RaptureHotbarModule.HotbarSlotType;
 
 namespace ARealmRecorded;
 
-// Draws the recording player's saved PvP hotbars where the game's hidden ones are.
+// Draws the recording player's saved PvP hotbars where they are in the HUD layout.
 // It is only a picture: there is nothing to click, and the game's hotbars and cooldowns are never changed
 public static unsafe class ReplayHotbars
 {
-    private const int barCount = 10;
-    private const int slotCount = 12;
+    private const int barCount = 18; // 10 hotbars and 8 cross hotbars
+    private const int hotbarCount = 10;
+    private const int slotCount = 16; // Hotbars only use 12
+
+    // Sizes and positions from the game's hotbar windows (ActionBarCustom, ActionCross and ActionDoubleCross)
+    private const float iconSize = 44;
+    private static readonly (int columns, Vector2 size, Vector2 firstIcon, Vector2 spacing)[] hotbarShapes =
+    [
+        (12, new(624, 72), new(48, 14), new(45, 0)),
+        (6, new(331, 121), new(48, 14), new(45, 49)),
+        (4, new(241, 170), new(48, 14), new(45, 49)),
+        (3, new(162, 260), new(14, 14), new(45, 49)),
+        (2, new(117, 358), new(14, 14), new(45, 49)),
+        (1, new(72, 618), new(14, 28), new(0, 45))
+    ];
+    private static readonly Vector2[] crossIcons = [ new(0, 29), new(42, 5), new(84, 29), new(42, 53) ]; // Left, up, right, down
+    private static readonly float[] crossGroups = [ 18, 156, 302, 440 ];
 
     // Packets are found by size and content because opcodes change every patch
     private const ushort playerSpawnLength = 664;
@@ -37,6 +53,7 @@ public static unsafe class ReplayHotbars
     private const uint limitBreakGeneralAction = 3;
     private const uint sprintGeneralAction = 4;
     private const uint sprintAction = 29057;
+    private static readonly uint[] commonActions = [ 29711, 29056, 29054, sprintAction ]; // Recuperate, Purify, Guard, Sprint
 
     private record struct Use(uint MS, long ReadyMS, int RecastMS, int Charges);
 
@@ -45,13 +62,20 @@ public static unsafe class ReplayHotbars
     private static readonly List<(uint ms, uint value, uint max)> limitGauge = [];
     private static uint recorderJob;
     private static HotbarSlot* slots; // Copies of the saved slots
+    private static readonly int[] filledSlots = new int[barCount];
+    private static readonly List<(uint route, uint action)> jobActions = []; // Shown when there is no hotbar to show
+    private static string lastStatus;
 
     public static void Load(FFXIVReplay* replay)
     {
         Clear();
 
         var recorder = FindRecorder(replay);
-        if (recorder == 0) return;
+        if (recorder == 0)
+        {
+            DalamudApi.LogInfo("Replay hotbars: not available, the recording player was not found");
+            return;
+        }
 
         var sheet = DalamudApi.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>();
         var casts = new Dictionary<uint, uint>();
@@ -88,6 +112,27 @@ public static unsafe class ReplayHotbars
                     break;
             }
         }
+
+        LoadJobActions();
+        DalamudApi.LogInfo($"Replay hotbars: recording player found, job {recorderJob}, {actions.Count} actions used, {limitGauge.Count} limit gauge updates, {jobActions.Count} job actions");
+    }
+
+    private static void LoadJobActions()
+    {
+        foreach (var route in DalamudApi.DataManager.GetExcelSheet<ActionComboRoute>())
+        {
+            if (route.Action[0].ValueNullable is { IsPvP: true } first && first.ClassJob.RowId == recorderJob)
+                jobActions.Add((route.RowId, first.RowId));
+        }
+
+        foreach (var action in DalamudApi.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>())
+        {
+            if (!action.IsPvP || !action.IsPlayerAction || action.ClassJob.RowId != recorderJob || jobActions.Exists(a => a.action == action.RowId)) continue;
+            jobActions.Add((0, action.RowId));
+        }
+
+        foreach (var id in commonActions)
+            jobActions.Add((0, id));
     }
 
     // Director updates are only sent to the recording player
@@ -154,6 +199,7 @@ public static unsafe class ReplayHotbars
         var module = uiModule->GetRaptureHotbarModule();
         if (!module->ModuleReady) return;
 
+        var sheet = DalamudApi.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>();
         slots = (HotbarSlot*)NativeMemory.AllocZeroed(barCount * slotCount, (nuint)sizeof(HotbarSlot));
         for (uint bar = 0; bar < barCount; bar++)
         {
@@ -167,8 +213,13 @@ public static unsafe class ReplayHotbars
                 if (group < 0 || group >= module->SavedHotbars.Length) continue;
 
                 ref var saved = ref module->SavedHotbars[group].Hotbars[(int)bar].Slots[(int)i];
-                if (saved.CommandType != HotbarSlotType.Empty)
-                    slot->Set(uiModule, saved.CommandType, saved.CommandId);
+                if (saved.CommandType == HotbarSlotType.Empty) continue;
+
+                // Jobs that weren't played in a long time can still have removed actions
+                if (saved.CommandType == HotbarSlotType.Action && sheet.GetRowOrDefault(saved.CommandId) is not { IsPvP: true }) continue;
+
+                slot->Set(uiModule, saved.CommandType, saved.CommandId);
+                filledSlots[bar]++;
             }
         }
     }
@@ -182,63 +233,212 @@ public static unsafe class ReplayHotbars
             slots[i].PopUpHelp.Dtor();
         NativeMemory.Free(slots);
         slots = null;
+        Array.Clear(filledSlots);
     }
 
     public static void Draw()
     {
-        if (!ARealmRecorded.Config.EnableHotbars || recorderJob == 0 || DalamudApi.ObjectTable.LocalPlayer == null) return;
+        if (recorderJob == 0) return;
+
+        if (!ARealmRecorded.Config.EnableHotbars)
+        {
+            LogStatus("turned off in the settings");
+            return;
+        }
 
         if (slots == null)
             LoadSlots();
-        if (slots == null) return;
 
-        // Which hotbars are turned on in the character configuration
-        if (!DalamudApi.GameConfig.TryGet(UiControlOption.HotbarDisp, out uint shownBars)) return;
+        // Which hotbars are turned on, this is a different setting for mouse and gamepad mode
+        DalamudApi.GameConfig.TryGet(UiControlOption.HotbarDisp, out uint shownBars);
+        var isGamepad = DalamudApi.GameConfig.TryGet(UiConfigOption.PadMode, out uint padMode) && padMode != 0;
 
         var ms = (uint)Math.Max(Common.ContentsReplayModule->seek.ToMilliseconds(), 0);
         var drawList = ImGui.GetBackgroundDrawList(ImGuiHelpers.MainViewport);
-        for (var i = 0; i < barCount; i++)
+        var status = new StringBuilder();
+        var isAnyDrawn = false;
+
+        if (slots != null)
         {
-            if ((shownBars & 1 << i) == 0) continue;
-
-            var addon = (AddonActionBarBase*)DalamudApi.GameGui.GetAddonByName(i == 0 ? "_ActionBar" : $"_ActionBar{i:00}").Address;
-            if (addon == null || !addon->AtkUnitBase.IsReady || addon->RaptureHotbarId >= barCount) continue;
-
-            var count = Math.Min(addon->ActionBarSlotVector.Count, slotCount);
-            for (var j = 0; j < count; j++)
+            for (var i = 0; i < hotbarCount; i++)
             {
-                var icon = addon->ActionBarSlotVector[j].Icon;
-                if (icon == null) continue;
+                if ((shownBars & 1 << i) == 0) continue;
 
-                GetNodeRect(&icon->AtkResNode, out var pos, out var size);
-                if (size.X > 0)
-                    DrawSlot(drawList, GetSlot(addon->RaptureHotbarId, (uint)j), pos + ImGuiHelpers.MainViewport.Pos, size, ms);
+                var hasLayout = TryGetLayout(i == 0 ? "_ActionBar" : $"_ActionBar{i:00}", out var layout);
+                status.Append($", hotbar {i + 1} ({filledSlots[i]} slots, {(hasLayout ? "HUD layout" : "default position")})");
+                if (filledSlots[i] == 0) continue;
+
+                DrawHotbar(drawList, i, hasLayout ? layout : null, ms);
+                isAnyDrawn = true;
             }
+
+            if (isGamepad)
+                isAnyDrawn |= DrawCrossHotbars(drawList, status, ms);
         }
+
+        if (!isAnyDrawn)
+            DrawJobActions(ms);
+
+        LogStatus($"{(isAnyDrawn ? "showing hotbars" : "showing a row of the job's actions, no hotbar to show")}, {(isGamepad ? "gamepad" : "mouse")} mode, turned on 0x{shownBars:X}, "
+            + $"saved hotbars {(slots != null ? "loaded" : "not ready")}, player {(DalamudApi.ObjectTable.LocalPlayer != null ? "found" : "not found")}, game's hotbars {CountGameHotbars()}{status}");
     }
 
-    // Hidden windows don't update their nodes' screen position
-    private static void GetNodeRect(AtkResNode* node, out Vector2 pos, out Vector2 size)
+    private static void LogStatus(string status)
     {
-        pos = Vector2.Zero;
-        size = new Vector2(node->Width, node->Height);
-        for (; node != null; node = node->ParentNode)
-        {
-            var scale = new Vector2(node->ScaleX, node->ScaleY);
-            pos = new Vector2(node->X, node->Y) + pos * scale;
-            size *= scale;
-        }
+        if (status == lastStatus) return;
+        lastStatus = status;
+        DalamudApi.LogInfo($"Replay hotbars: {status}");
     }
+
+    private static string CountGameHotbars()
+    {
+        int found = 0, ready = 0, visible = 0;
+        for (var i = 0; i <= hotbarCount; i++)
+        {
+            var addon = (AtkUnitBase*)DalamudApi.GameGui.GetAddonByName(i switch { 0 => "_ActionBar", hotbarCount => "_ActionCross", _ => $"_ActionBar{i:00}" }).Address;
+            if (addon == null) continue;
+            found++;
+            if (addon->IsReady) ready++;
+            if (addon->IsVisible) visible++;
+        }
+        return $"{found} found {ready} ready {visible} visible";
+    }
+
+    // Only reads the list, the game's own function adds hotbars that are missing from it
+    private static bool TryGetLayout(string addonName, out AddonConfigEntry layout)
+    {
+        layout = default;
+        var config = AddonConfig.Instance();
+        if (config == null || !config->IsLoaded || config->ActiveDataSet == null) return false;
+
+        var hash = ~Lumina.Misc.Crc32.Get($"{addonName}_a");
+        foreach (var entry in config->ActiveDataSet->UsedAddonConfigEntries)
+        {
+            if (entry.Value == null || entry.Value->AddonNameHash != hash) continue;
+            layout = *entry.Value;
+            return layout.Scale > 0;
+        }
+        return false;
+    }
+
+    // The position is a percentage of the screen, for one of the window's 9 corners, edges and center
+    private static Vector2 GetLayoutPosition(AddonConfigEntry layout, Vector2 size, out float scale)
+    {
+        scale = layout.Scale * AtkUnitBase.GetGlobalUIScale();
+        var anchor = new Vector2(layout.ByteValue1 % 3, layout.ByteValue1 / 3) / 2;
+        return ImGuiHelpers.MainViewport.Pos + ImGuiHelpers.MainViewport.Size * new Vector2(layout.X, layout.Y) / 100 - size * scale * anchor;
+    }
+
+    private static Vector2 GetDefaultPosition(Vector2 size, float bottom, out float scale)
+    {
+        scale = AtkUnitBase.GetGlobalUIScale();
+        return ImGuiHelpers.MainViewport.Pos + ImGuiHelpers.MainViewport.Size * new Vector2(0.5f, 1) - new Vector2(size.X / 2, size.Y + bottom) * scale;
+    }
+
+    private static void DrawHotbar(ImDrawListPtr drawList, int bar, AddonConfigEntry? layout, uint ms)
+    {
+        var shape = hotbarShapes[layout is { } l ? Math.Clamp((int)(l.ElementFlags >> 8 & 0xFF) - 1, 0, hotbarShapes.Length - 1) : 0];
+        float scale;
+        var pos = layout != null ? GetLayoutPosition(layout.Value, shape.size, out scale) : GetDefaultPosition(shape.size, 20 + bar * 50, out scale);
+        for (var i = 0; i < 12; i++)
+            DrawSlot(drawList, GetSlot((uint)bar, (uint)i), pos + (shape.firstIcon + shape.spacing * new Vector2(i % shape.columns, i / shape.columns)) * scale, new Vector2(iconSize * scale), ms);
+    }
+
+    private static bool DrawCrossHotbars(ImDrawListPtr drawList, StringBuilder status, uint ms)
+    {
+        var bar = GetCrossHotbar();
+        if (bar < 0)
+        {
+            status.Append(", no saved cross hotbar");
+            return false;
+        }
+
+        var size = new Vector2(588, 210);
+        var hasLayout = TryGetLayout("_ActionCross", out var layout);
+        float scale;
+        var pos = hasLayout ? GetLayoutPosition(layout, size, out scale) : GetDefaultPosition(size, 0, out scale);
+        status.Append($", cross hotbar {bar - hotbarCount + 1} ({filledSlots[bar]} slots, {(hasLayout ? "HUD layout" : "default position")})");
+
+        // The other display type has both D-pads on the left and all buttons on the right
+        var isAlternate = DalamudApi.GameConfig.TryGet(UiConfigOption.HotbarCrossDisp, out uint displayType) && displayType != 0;
+        for (var i = 0; i < 4; i++)
+        {
+            var group = isAlternate && i is 1 or 2 ? 3 - i : i;
+            DrawCrossGroup(drawList, bar, i, pos + new Vector2(crossGroups[group], 79) * scale, scale, ms);
+        }
+
+        // Without its own position the double cross hotbar replaces the cross hotbar while it is used, which isn't recorded
+        var isPvPSetting = DalamudApi.GameConfig.TryGet(UiConfigOption.HotbarCrossSetPvpModeActive, out uint pvpSettings) && pvpSettings != 0;
+        if (DalamudApi.GameConfig.TryGet(isPvPSetting ? UiConfigOption.HotbarWXHBEnablePvP : UiConfigOption.HotbarWXHBEnable, out uint isEnabled) && isEnabled != 0
+            && DalamudApi.GameConfig.TryGet(UiConfigOption.HotbarWXHBFreeLayout, out uint isSeparate) && isSeparate != 0)
+        {
+            DrawDoubleCrossHotbar(drawList, "_ActionDoubleCrossL", isPvPSetting ? UiConfigOption.HotbarWXHBSetLeftPvP : UiConfigOption.HotbarWXHBSetLeft, status, ms);
+            DrawDoubleCrossHotbar(drawList, "_ActionDoubleCrossR", isPvPSetting ? UiConfigOption.HotbarWXHBSetRightPvP : UiConfigOption.HotbarWXHBSetRight, status, ms);
+        }
+        return true;
+    }
+
+    // Changing sets isn't recorded, so this is the last one used in PvP, or else the first one with something in it
+    private static int GetCrossHotbar()
+    {
+        if (DalamudApi.GameConfig.TryGet(UiConfigOption.HotbarCrossActiveSetPvP, out uint set) && set < barCount - hotbarCount && filledSlots[hotbarCount + set] > 0)
+            return hotbarCount + (int)set;
+        return Array.FindIndex(filledSlots, hotbarCount, count => count > 0);
+    }
+
+    private static void DrawDoubleCrossHotbar(ImDrawListPtr drawList, string addonName, UiConfigOption option, StringBuilder status, uint ms)
+    {
+        // Each cross hotbar has a left and a right half
+        if (!DalamudApi.GameConfig.TryGet(option, out uint half) || half >= (barCount - hotbarCount) * 2 || !TryGetLayout(addonName, out var layout)) return;
+
+        var bar = hotbarCount + (int)half / 2;
+        var firstGroup = (int)half % 2 * 2;
+        var pos = GetLayoutPosition(layout, new Vector2(266, 140), out var scale) + new Vector2(0, 18) * scale;
+        status.Append($", double cross hotbar {bar - hotbarCount + 1}{(firstGroup == 0 ? "L" : "R")}");
+        DrawCrossGroup(drawList, bar, firstGroup, pos, scale, ms);
+        DrawCrossGroup(drawList, bar, firstGroup + 1, pos + new Vector2(138, 0) * scale, scale, ms);
+    }
+
+    private static void DrawCrossGroup(ImDrawListPtr drawList, int bar, int group, Vector2 pos, float scale, uint ms)
+    {
+        for (var i = 0; i < crossIcons.Length; i++)
+            DrawSlot(drawList, GetSlot((uint)bar, (uint)(group * crossIcons.Length + i)), pos + crossIcons[i] * scale, new Vector2(iconSize * scale), ms);
+    }
+
+    // Can be dragged, its position is saved with the other plugin windows
+    private static void DrawJobActions(uint ms)
+    {
+        var size = new Vector2(iconSize * AtkUnitBase.GetGlobalUIScale());
+        var spacing = size.X * 0.05f;
+        ImGuiHelpers.ForceNextWindowMainViewport();
+        ImGui.SetNextWindowPos(GetDefaultPosition(Vector2.Zero, 100, out _), ImGuiCond.FirstUseEver, new Vector2(0.5f, 1));
+        ImGui.Begin("Replay Hotbar", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav);
+        var pos = ImGui.GetCursorScreenPos();
+        var drawList = ImGui.GetWindowDrawList();
+        for (var i = 0; i < jobActions.Count; i++)
+        {
+            var (route, id) = jobActions[i];
+            var action = route != 0 ? GetComboAction(route, ms) : GetAdjustedAction(id);
+            DrawIcon(drawList, HotbarSlotType.Action, action, 0, pos + new Vector2(i * (size.X + spacing), 0), size, ms);
+        }
+        ImGui.Dummy(new Vector2(jobActions.Count * (size.X + spacing), size.Y));
+        ImGui.End();
+    }
+
+    // Some actions turn into another while the player has a status
+    private static uint GetAdjustedAction(uint id) =>
+        DalamudApi.ObjectTable.LocalPlayer != null ? ActionManager.Instance()->GetAdjustedActionId(id) : id;
 
     private static void DrawSlot(ImDrawListPtr drawList, HotbarSlot* slot, Vector2 pos, Vector2 size, uint ms)
     {
         if (slot->CommandType == HotbarSlotType.Empty) return;
 
         // What the slot looks like right now, this also finds the icons of macros and of actions that turn into another
-        HotbarSlotType type;
-        uint id;
+        var type = slot->ApparentSlotType;
+        var id = slot->ApparentActionId;
         ushort param;
-        RaptureHotbarModule.GetSlotAppearance(&type, &id, &param, Common.UIModule->GetRaptureHotbarModule(), slot);
+        if (DalamudApi.ObjectTable.LocalPlayer != null)
+            RaptureHotbarModule.GetSlotAppearance(&type, &id, &param, Common.UIModule->GetRaptureHotbarModule(), slot);
 
         if (slot->CommandType == HotbarSlotType.PvPCombo && GetComboAction(slot->CommandId, ms) is var comboAction and not 0)
         {
@@ -246,13 +446,11 @@ public static unsafe class ReplayHotbars
             id = comboAction;
         }
 
-        var iconID = slot->GetIconIdForSlot(type, id);
-        if (iconID <= 0) return;
+        DrawIcon(drawList, type, id, type != HotbarSlotType.Action ? slot->GetIconIdForSlot(type, id) : 0, pos, size, ms);
+    }
 
-        var end = pos + size;
-        var texture = DalamudApi.TextureProvider.GetFromGameIcon(new GameIconLookup((uint)iconID)).GetWrapOrEmpty();
-        drawList.AddImageRounded(texture.Handle, pos, end, Vector2.Zero, Vector2.One, 0xFFFFFFFF, size.X * 0.1f);
-
+    private static void DrawIcon(ImDrawListPtr drawList, HotbarSlotType type, uint id, int iconID, Vector2 pos, Vector2 size, uint ms)
+    {
         var isLimitBreak = type == HotbarSlotType.GeneralAction && id == limitBreakGeneralAction;
         if (type == HotbarSlotType.GeneralAction && id == sprintGeneralAction)
         {
@@ -260,11 +458,19 @@ public static unsafe class ReplayHotbars
             id = sprintAction;
         }
 
-        if (type == HotbarSlotType.Action && DalamudApi.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>().GetRowOrDefault(id) is { } action)
+        var action = type == HotbarSlotType.Action ? DalamudApi.DataManager.GetExcelSheet<Lumina.Excel.Sheets.Action>().GetRowOrDefault(id) : null;
+        if (iconID <= 0)
+            iconID = action?.Icon ?? 0;
+        if (iconID <= 0) return;
+
+        var texture = DalamudApi.TextureProvider.GetFromGameIcon(new GameIconLookup((uint)iconID)).GetWrapOrEmpty();
+        drawList.AddImageRounded(texture.Handle, pos, pos + size, Vector2.Zero, Vector2.One, 0xFFFFFFFF, size.X * 0.1f);
+
+        if (action != null)
         {
-            isLimitBreak = action.ActionCategory.RowId == limitBreakCategory && action.IsPlayerAction;
+            isLimitBreak = action.Value.ActionCategory.RowId == limitBreakCategory && action.Value.IsPlayerAction;
             if (!isLimitBreak)
-                DrawCooldown(drawList, action, pos, size, ms);
+                DrawCooldown(drawList, action.Value, pos, size, ms);
         }
 
         if (isLimitBreak)
@@ -358,6 +564,8 @@ public static unsafe class ReplayHotbars
         cooldowns.Clear();
         actions.Clear();
         limitGauge.Clear();
+        jobActions.Clear();
         recorderJob = 0;
+        lastStatus = null;
     }
 }

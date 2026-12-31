@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Numerics;
 using Dalamud.Game.ClientState.Conditions;
 using Dalamud.Interface;
+using Dalamud.Interface.GameFonts;
+using Dalamud.Interface.ManagedFontAtlas;
 using Dalamud.Interface.Utility;
 using FFXIVClientStructs.FFXIV.Client.System.Framework;
 using FFXIVClientStructs.FFXIV.Component.GUI;
@@ -25,6 +27,11 @@ public static unsafe class PlaybackControlsUI
     private static float lastSeek = 0;
     private static bool showUnstuckButton = false;
     private static readonly Stopwatch unstuckTimer = new();
+    private static IFontHandle skipFont;
+
+    public static void Initialize() => skipFont = DalamudApi.PluginInterface.UiBuilder.FontAtlas.NewGameFontHandle(new GameFontStyle(GameFontFamilyAndSize.Axis18));
+
+    public static void Dispose() => skipFont?.Dispose();
 
     public static void Draw()
     {
@@ -239,31 +246,71 @@ public static unsafe class PlaybackControlsUI
         var play = addon->GetNodeById(playButtonID);
         if (play == null || !play->IsVisible()) return;
 
-        // The button's image is 5 pixels smaller than it on each side
+        // The window's texture also has the game's fast forward button
+        const int playPartID = 10;
+        var image = (AtkImageNode*)((AtkComponentNode*)play)->Component->UldManager.SearchNodeById(2);
+        if (image == null || image->PartsList == null || image->PartsList->PartCount <= playPartID) return;
+        var asset = image->PartsList->Parts[playPartID].UldAsset;
+        if (asset == null || !asset->AtkTexture.IsTextureReady()) return;
+        var texture = asset->AtkTexture.GetKernelTexture();
+        if (texture == null || texture->D3D11ShaderResourceView == null) return;
+
         var scale = addon->Scale;
-        var size = new Vector2(22, 26) * scale;
-        var pos = new Vector2(play->ScreenX, play->ScreenY + play->GetHeight() * scale / 2 - size.Y / 2) + ImGuiHelpers.MainViewport.Pos;
-        DrawSkipButton("-5", "Go back 5 seconds.", -5_000, pos + new Vector2(4 * scale - size.X, 0), size);
-        DrawSkipButton("+5", "Skip 5 seconds.", 5_000, pos + new Vector2((play->GetWidth() - 2) * scale, 0), size);
+        var center = new Vector2(play->ScreenX, play->ScreenY) + new Vector2(play->GetWidth(), play->GetHeight()) * scale / 2 + ImGuiHelpers.MainViewport.Pos;
+        var offset = new Vector2(29.25f * scale, 0);
+        var handle = new ImTextureID(texture->D3D11ShaderResourceView);
+        DrawSkipButton("Back", "Go back 5 seconds.", -5_000, center - offset, scale, handle);
+        DrawSkipButton("Forward", "Skip 5 seconds.", 5_000, center + offset, scale, handle);
     }
 
-    private static void DrawSkipButton(string label, string tooltip, int ms, Vector2 pos, Vector2 size)
+    private static void DrawSkipButton(string name, string tooltip, int ms, Vector2 center, float scale, ImTextureID texture)
     {
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowMinSize, Vector2.One);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 0f);
-        ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, Vector2.Zero);
+        var size = new Vector2(24, 36) * scale;
         ImGuiHelpers.ForceNextWindowMainViewport();
-        ImGui.SetNextWindowPos(pos);
+        ImGui.SetNextWindowPos(center - new Vector2(12) * scale);
         ImGui.SetNextWindowSize(size);
-        ImGui.Begin($"##Skip{label}", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav);
-        ImGui.SetWindowFontScale(size.Y * 0.55f / ImGui.GetFontSize());
-        if (ImGui.Button(label, size))
+        ImGui.Begin($"##Skip{name}", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav);
+        if (ImGui.InvisibleButton(name, size))
             ReplayManager.Skip(ms);
-        ImGui.SetWindowFontScale(1);
+        var isHovered = ImGui.IsItemHovered();
         ImGuiEx.SetItemTooltip(tooltip);
+
+        var drawList = ImGui.GetWindowDrawList();
+        drawList.PushClipRectFullScreen();
+
+        // Smaller than the other round buttons, there isn't enough space beside the play button
+        var textureSize = new Vector2(220, 304);
+        var partSize = new Vector2(44);
+        var part = new Vector2(isHovered ? 44 : 0, 212);
+        var uv0 = part / textureSize;
+        var uv1 = (part + partSize) / textureSize;
+        if (ms < 0)
+            (uv0.X, uv1.X) = (uv1.X, uv0.X);
+        var halfSize = partSize * 0.8f * scale / 2;
+        for (var i = 0; i < (isHovered ? 2 : 1); i++) // The game's buttons glow more while hovered
+            drawList.AddImage(texture, center - halfSize, center + halfSize, uv0, uv1);
+
+        if (skipFont.Available)
+        {
+            using var _ = skipFont.Push();
+            var font = ImGui.GetFont();
+            var fontSize = 12 * scale;
+            var textSize = ImGui.CalcTextSize("5") * (fontSize / ImGui.GetFontSize());
+            var textPos = center + new Vector2(-textSize.X / 2, 11 * scale);
+            for (var i = 0; i < 8; i++)
+            {
+                var (sin, cos) = MathF.SinCos(i * MathF.Tau / 8);
+                drawList.AddText(font, fontSize, textPos + new Vector2(sin, cos) * scale, 0x50E08C00, "5");
+            }
+            drawList.AddText(font, fontSize, textPos, 0xFFFFFFFF, "5");
+        }
+
+        drawList.PopClipRect();
         ImGui.End();
-        ImGui.PopStyleVar(4);
+        ImGui.PopStyleVar(3);
     }
 
     private static void DrawReplaySettings()
