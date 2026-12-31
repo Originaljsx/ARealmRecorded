@@ -1,0 +1,29 @@
+[
+  {
+    "Author": "UnknownX",
+    "Name": "A Realm Recorded PvP",
+    "InternalName": "ARealmRecordedPvP",
+    "AssemblyVersion": "1.0.3.1",
+    "Description": "A fork of A Realm Recorded by UnknownX that also records Crystalline Conflict. Turn off the original first, the two can't run together.",
+    "ApplicableVersion": "any",
+    "RepoUrl": "https://github.com/Originaljsx/ARealmRecorded",
+    "CategoryTags": [
+      "utility"
+    ],
+    "DalamudApiLevel": 15,
+    "LoadRequiredState": 0,
+    "LoadSync": false,
+    "CanUnloadAsync": false,
+    "LoadPriority": 0,
+    "IconUrl": "https://raw.githubusercontent.com/goatcorp/PluginDistD17/main/stable/ARealmRecorded/images/icon.png",
+    "Punchline": "Duty recorder for Crystalline Conflict and PvE.",
+    "AcceptsFeedback": true,
+    "IsHide": false,
+    "IsTestingExclusive": false,
+    "DownloadCount": 0,
+    "LastUpdate": 1798701817,
+    "DownloadLinkInstall": "https://raw.githubusercontent.com/Originaljsx/ARealmRecorded/master/dist/latest.zip",
+    "DownloadLinkTesting": "https://raw.githubusercontent.com/Originaljsx/ARealmRecorded/master/dist/latest.zip",
+    "DownloadLinkUpdate": "https://raw.githubusercontent.com/Originaljsx/ARealmRecorded/master/dist/latest.zip"
+  }
+]
