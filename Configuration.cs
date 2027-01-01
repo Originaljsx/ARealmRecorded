@@ -18,12 +18,10 @@ public class Configuration : PluginConfiguration, IPluginConfiguration
     public bool EnableWaymarks = true;
     public bool EnableRealNames = true;
     public bool EnableHotbars = true;
-    public bool EnableTargetAbilities = true;
     public bool EnableRecentAbilities = true;
-    public int TargetAbilitiesX = -1; // -1 until it has been moved
-    public int TargetAbilitiesY = -1;
-    public int RecentAbilitiesX = -1; // The right side, new abilities are added there
+    public int RecentAbilitiesX = -1; // The right side, new abilities are added there. -1 until it has been moved
     public int RecentAbilitiesY = -1;
     public int PlaybackWindowX = -1; // -1 until it has been moved
     public int PlaybackWindowY = -1;
+    public float PlaybackWindowScale = 0.8f;
 }

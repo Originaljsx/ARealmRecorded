@@ -87,7 +87,15 @@ public static unsafe class PlaybackControlsUI
         }
 
         DrawSkipButtons(addon);
+        PlaybackWindow.DrawResizeGrip();
 
+        // The buttons shrink and grow with the game's window
+        var scale = ARealmRecorded.Config.PlaybackWindowScale;
+        var style = ImGui.GetStyle();
+        using var windowPadding = ImGuiEx.StyleVarBlock.Begin(ImGuiStyleVar.WindowPadding, style.WindowPadding * scale);
+        using var framePadding = ImGuiEx.StyleVarBlock.Begin(ImGuiStyleVar.FramePadding, style.FramePadding * scale);
+        using var itemSpacing = ImGuiEx.StyleVarBlock.Begin(ImGuiStyleVar.ItemSpacing, style.ItemSpacing * scale);
+        using var itemInnerSpacing = ImGuiEx.StyleVarBlock.Begin(ImGuiStyleVar.ItemInnerSpacing, style.ItemInnerSpacing * scale);
         using var _ = ImGuiEx.StyleVarBlock.Begin(ImGuiStyleVar.Alpha, ARealmRecorded.Config.EnablePlaybackControlHiding && shouldPlaybackControlHide && !showUnstuckButton ? 0.001f : 1);
         var addonW = addon->RootNode->GetWidth() * addon->Scale;
         var addonPadding = addon->Scale * 8;
@@ -95,6 +103,7 @@ public static unsafe class PlaybackControlsUI
         ImGui.SetNextWindowPos(new Vector2(addon->X + addonPadding, addon->Y + addonPadding) + ImGuiHelpers.MainViewport.Pos, ImGuiCond.Always, Vector2.UnitY);
         ImGui.SetNextWindowSize(new Vector2(addonW - addonPadding * 2, 0));
         ImGui.Begin("Expanded Playback", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings);
+        ImGui.SetWindowFontScale(scale);
 
         if (showReplaySettings && !Common.ContentsReplayModule->IsLoadingChapter)
         {
@@ -301,14 +310,14 @@ public static unsafe class PlaybackControlsUI
     }
 
     // White with a blue glow like the game's own text, the position is on its top edge
-    public static void DrawGameText(ImDrawListPtr drawList, string text, Vector2 pos, float fontSize, float scale, float alignment = 0.5f)
+    public static void DrawGameText(ImDrawListPtr drawList, string text, Vector2 pos, float fontSize, float scale)
     {
         if (!gameFont.Available) return;
 
         using var _ = gameFont.Push();
         var font = ImGui.GetFont();
         var textSize = ImGui.CalcTextSize(text) * (fontSize / ImGui.GetFontSize());
-        var textPos = pos - new Vector2(textSize.X * alignment, 0);
+        var textPos = pos - new Vector2(textSize.X / 2, 0);
         for (var i = 0; i < 8; i++)
         {
             var (sin, cos) = MathF.SinCos(i * MathF.Tau / 8);
@@ -343,7 +352,6 @@ public static unsafe class PlaybackControlsUI
         }
 
         save |= ImGui.Checkbox("Show Hotbars (Crystalline Conflict)", ref ARealmRecorded.Config.EnableHotbars);
-        save |= ImGui.Checkbox("Show Abilities of the Clicked Player (Crystalline Conflict)", ref ARealmRecorded.Config.EnableTargetAbilities);
         save |= ImGui.Checkbox("Show Recent Abilities (Crystalline Conflict)", ref ARealmRecorded.Config.EnableRecentAbilities);
 
         save |= ImGui.SliderFloat("Loading Speed", ref ARealmRecorded.Config.MaxSeekDelta, 100, 2000, "%.f%%");

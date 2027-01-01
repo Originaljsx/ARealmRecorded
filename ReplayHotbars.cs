@@ -12,13 +12,16 @@ using FFXIVClientStructs.FFXIV.Client.UI.Misc;
 using FFXIVClientStructs.FFXIV.Component.GUI;
 using Hypostasis.Game.Structures;
 using Lumina.Excel.Sheets;
+using CameraManager = FFXIVClientStructs.FFXIV.Client.Game.Control.CameraManager;
+using TargetSystem = FFXIVClientStructs.FFXIV.Client.Game.Control.TargetSystem;
+using GameObject = FFXIVClientStructs.FFXIV.Client.Game.Object.GameObject;
 using HotbarSlot = FFXIVClientStructs.FFXIV.Client.UI.Misc.RaptureHotbarModule.HotbarSlot;
 using HotbarSlotType = FFXIVClientStructs.FFXIV.Client.UI.Misc.RaptureHotbarModule.HotbarSlotType;
 
 namespace ARealmRecorded;
 
 // Draws the recording player's saved PvP hotbars where they are in the HUD layout.
-// Other players' hotbars aren't in the recording, so for them it's a row of their job's actions.
+// Other players' hotbars aren't in the recording, so while spectating them it's their job's actions.
 // It is only a picture: there is nothing to click, and the game's hotbars and cooldowns are never changed
 public static unsafe class ReplayHotbars
 {
@@ -40,6 +43,7 @@ public static unsafe class ReplayHotbars
     private static readonly Vector2[] crossIcons = [ new(0, 29), new(42, 5), new(84, 29), new(42, 53) ]; // Left, up, right, down
     private static readonly float[] crossGroups = [ 18, 156, 302, 440 ];
     private const float crossGroupsY = 79;
+    private static readonly Vector2 crossSize = new(588, 210);
     private const float halfWidth = 266; // Half of a cross hotbar has two groups
 
     // Packets are found by size and content because opcodes change every patch
@@ -105,7 +109,9 @@ public static unsafe class ReplayHotbars
     private const int recentMS = 6_000;
     private const int recentFadeMS = 1_000;
     private const int recentSlideMS = 200;
-    private const int recentCount = 8;
+    private const int recentCount = 3;
+    private const float recentIconSize = 24;
+    private const float recentSpacing = 26;
 
     private record struct Use(uint MS, long ReadyMS, int RecastMS, int Charges);
 
@@ -135,7 +141,7 @@ public static unsafe class ReplayHotbars
     private static HotbarSlot* slots; // Copies of the saved slots
     private static readonly int[] filledSlots = new int[barCount];
     private static readonly List<(Vector2 min, Vector2 max)> usedAreas = []; // Where hotbars were drawn this frame
-    private static string draggedWindow;
+    private static bool isHeld;
     private static bool isDragged;
     private static Vector2 dragOffset;
     private static string lastStatus;
@@ -454,18 +460,38 @@ public static unsafe class ReplayHotbars
         var status = new StringBuilder();
         usedAreas.Clear();
 
-        if (recorder == null)
+        var spectated = GetSpectated();
+        var player = spectated != null && players.TryGetValue(spectated.EntityId, out var other) && other.Job != 0 ? other : recorder;
+        ReadStatuses(player != recorder ? spectated : DalamudApi.ObjectTable.LocalPlayer);
+        status.Append($"spectating {GetName(spectated)}, other camera target {GetName(GetPlayer(TargetSystem.Instance()->IdleCamTarget))}, ");
+
+        if (player == null)
             status.Append("the recording player was not found");
         else if (!ARealmRecorded.Config.EnableHotbars)
             status.Append("turned off in the settings");
         else
-            DrawHotbars(status, ms);
+            DrawHotbars(status, player, ms);
 
-        DrawAbilities(status, ms);
+        status.Append($", recent abilities {(ARealmRecorded.Config.EnableRecentAbilities ? "on" : "off")}");
+        if (player != null && ARealmRecorded.Config.EnableRecentAbilities)
+            DrawRecentAbilities(player, ms);
         LogStatus(status.ToString());
+
+        string GetName(IPlayerCharacter character) => character == null ? "nobody"
+            : !players.TryGetValue(character.EntityId, out var found) ? "an unknown player"
+            : found == recorder ? "the recording player" : $"job {found.Job}";
     }
 
-    private static void DrawHotbars(StringBuilder status, uint ms)
+    // Who the camera follows. The target isn't it, during playback that is who the spectated player has targeted
+    private static IPlayerCharacter GetSpectated()
+    {
+        var camera = CameraManager.Instance()->Camera;
+        return camera != null ? GetPlayer(camera->GetCameraTargetObject()) : null;
+    }
+
+    private static IPlayerCharacter GetPlayer(GameObject* obj) => DalamudApi.ObjectTable.CreateObjectReference((nint)obj) as IPlayerCharacter;
+
+    private static void DrawHotbars(StringBuilder status, Player player, uint ms)
     {
         if (slots == null)
             LoadSlots();
@@ -477,9 +503,7 @@ public static unsafe class ReplayHotbars
         var drawList = ImGui.GetBackgroundDrawList(ImGuiHelpers.MainViewport);
         var bars = new StringBuilder();
         var isAnyDrawn = false;
-        ReadStatuses(DalamudApi.ObjectTable.LocalPlayer);
-
-        if (slots != null)
+        if (player == recorder && slots != null)
         {
             for (var i = 0; i < hotbarCount; i++)
             {
@@ -498,9 +522,9 @@ public static unsafe class ReplayHotbars
         }
 
         if (!isAnyDrawn)
-            DrawJobActions(ms);
+            DrawJobActions(drawList, player, shownBars, isGamepad, ms);
 
-        status.Append($"{(isAnyDrawn ? "showing hotbars" : "showing a row of the job's actions, no hotbar to show")}, {(isGamepad ? "gamepad" : "mouse")} mode, turned on 0x{shownBars:X}, "
+        status.Append($"{(isAnyDrawn ? "showing hotbars" : "showing the job's actions")}, {(isGamepad ? "gamepad" : "mouse")} mode, turned on 0x{shownBars:X}, "
             + $"saved hotbars {(slots != null ? "loaded" : "not ready")}, player {(DalamudApi.ObjectTable.LocalPlayer != null ? "found" : "not found")}, game's hotbars {CountGameHotbars()}{bars}");
     }
 
@@ -556,11 +580,15 @@ public static unsafe class ReplayHotbars
         return ImGuiHelpers.MainViewport.Pos + ImGuiHelpers.MainViewport.Size * new Vector2(0.5f, 1) - new Vector2(size.X / 2, size.Y + bottom) * scale;
     }
 
+    private static Vector2 GetHotbarPosition(int bar, AddonConfigEntry? layout, out (int columns, Vector2 size, Vector2 firstIcon, Vector2 spacing) shape, out float scale)
+    {
+        shape = hotbarShapes[layout is { } l ? Math.Clamp((int)(l.ElementFlags >> 8 & 0xFF) - 1, 0, hotbarShapes.Length - 1) : 0];
+        return layout != null ? GetLayoutPosition(layout.Value, shape.size, out scale) : GetDefaultPosition(shape.size, 20 + bar * 50, out scale);
+    }
+
     private static void DrawHotbar(ImDrawListPtr drawList, int bar, AddonConfigEntry? layout, uint ms)
     {
-        var shape = hotbarShapes[layout is { } l ? Math.Clamp((int)(l.ElementFlags >> 8 & 0xFF) - 1, 0, hotbarShapes.Length - 1) : 0];
-        float scale;
-        var pos = layout != null ? GetLayoutPosition(layout.Value, shape.size, out scale) : GetDefaultPosition(shape.size, 20 + bar * 50, out scale);
+        var pos = GetHotbarPosition(bar, layout, out var shape, out var scale);
         var lastIcon = shape.firstIcon + shape.spacing * new Vector2(shape.columns - 1, 12 / shape.columns - 1);
         usedAreas.Add((pos + shape.firstIcon * scale, pos + (lastIcon + new Vector2(iconSize)) * scale));
         for (var i = 0; i < 12; i++)
@@ -576,10 +604,7 @@ public static unsafe class ReplayHotbars
             return false;
         }
 
-        var size = new Vector2(588, 210);
-        var hasLayout = TryGetLayout("_ActionCross", out var layout);
-        float scale;
-        var pos = hasLayout ? GetLayoutPosition(layout, size, out scale) : GetDefaultPosition(size, 0, out scale);
+        var pos = GetCrossPosition(out var scale, out var hasLayout);
         status.Append($", cross hotbar {bar - hotbarCount + 1} ({filledSlots[bar]} slots, {(hasLayout ? "HUD layout" : "default position")})");
 
         // The other display type has both D-pads on the left and all buttons on the right
@@ -664,6 +689,12 @@ public static unsafe class ReplayHotbars
         }
     }
 
+    private static Vector2 GetCrossPosition(out float scale, out bool hasLayout)
+    {
+        hasLayout = TryGetLayout("_ActionCross", out var layout);
+        return hasLayout ? GetLayoutPosition(layout, crossSize, out scale) : GetDefaultPosition(crossSize, 0, out scale);
+    }
+
     private static uint GetOption(UiConfigOption option) => DalamudApi.GameConfig.TryGet(option, out uint value) ? value : 0;
 
     // 0-15 are the halves of the 8 sets, 16-17 are of the next set and 18-19 of the previous set
@@ -735,79 +766,38 @@ public static unsafe class ReplayHotbars
             DrawSlot(drawList, GetSlot((uint)bar, (uint)(group * crossIcons.Length + i)), pos + crossIcons[i] * scale, new Vector2(iconSize * scale), ms);
     }
 
-    // Can be dragged, its position is saved with the other plugin windows
-    private static void DrawJobActions(uint ms)
+    // In place of the first hotbar, or of the cross hotbar in gamepad mode
+    private static void DrawJobActions(ImDrawListPtr drawList, Player player, uint shownBars, bool isGamepad, uint ms)
     {
-        var size = new Vector2(iconSize * AtkUnitBase.GetGlobalUIScale());
-        var spacing = size.X * 0.05f;
-        ImGuiHelpers.ForceNextWindowMainViewport();
-        ImGui.SetNextWindowPos(GetDefaultPosition(Vector2.Zero, 100, out _), ImGuiCond.FirstUseEver, new Vector2(0.5f, 1));
-        ImGui.Begin("Replay Hotbar", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav);
-        var pos = ImGui.GetCursorScreenPos();
-        var drawList = ImGui.GetWindowDrawList();
-        for (var i = 0; i < recorder.Buttons.Count; i++)
-            DrawIcon(drawList, recorder, HotbarSlotType.Action, GetButtonAction(recorder, recorder.Buttons[i], ms), 0, pos + new Vector2(i * (size.X + spacing), 0), size, ms);
-        var rowSize = new Vector2(recorder.Buttons.Count * (size.X + spacing), size.Y);
-        ImGui.Dummy(rowSize);
-        ImGui.End();
-        usedAreas.Add((pos, pos + rowSize));
-    }
-
-    // For the player that is targeted, or else the recording player
-    private static void DrawAbilities(StringBuilder status, uint ms)
-    {
-        AddPlaybackArea();
-
-        var target = (DalamudApi.TargetManager.Target ?? DalamudApi.TargetManager.FocusTarget) as IPlayerCharacter;
-        var player = recorder;
-        if (target != null && target.EntityId != DalamudApi.ObjectTable.LocalPlayer?.EntityId && players.TryGetValue(target.EntityId, out var other) && other.Job != 0)
-            player = other;
-        if (player == null) return;
-
-        var config = ARealmRecorded.Config;
-        var scale = AtkUnitBase.GetGlobalUIScale();
-        var recentSize = new Vector2(recentCount * 42, 40) * scale;
-        var isRecentMoved = config.RecentAbilitiesX >= 0;
-        if (config.EnableRecentAbilities && isRecentMoved)
-            AddUsedArea(ClampToScreen(new Vector2(config.RecentAbilitiesX - recentSize.X, config.RecentAbilitiesY), recentSize), recentSize);
-
-        if (player != recorder)
+        float scale;
+        Vector2 center;
+        var shape = hotbarShapes[0];
+        if (isGamepad)
         {
-            status.Append($", clicked player's job {player.Job}, {(config.EnableTargetAbilities ? $"{player.Buttons.Count} icons" : "turned off")}");
-            if (config.EnableTargetAbilities)
-                DrawTargetAbilities(target, player, scale, ms);
+            center = GetCrossPosition(out scale, out _) + crossSize * new Vector2(0.5f, 0.62f) * scale;
+        }
+        else
+        {
+            var bar = 0;
+            while (bar < hotbarCount && ((shownBars & 1 << bar) == 0 || filledSlots[bar] == 0))
+                bar++;
+            bar %= hotbarCount;
+            var pos = GetHotbarPosition(bar, TryGetLayout(bar == 0 ? "_ActionBar" : $"_ActionBar{bar:00}", out var layout) ? layout : null, out shape, out scale);
+            center = pos + (shape.firstIcon + (shape.spacing * new Vector2(shape.columns - 1, 12 / shape.columns - 1) + new Vector2(iconSize)) / 2) * scale;
         }
 
-        status.Append($", recent abilities {(config.EnableRecentAbilities ? "on" : "off")}");
-        if (config.EnableRecentAbilities)
-            DrawRecentAbilities(player, isRecentMoved, recentSize, scale, ms);
-    }
+        // Jobs don't have exactly 12 actions, a single row gets longer or shorter and the other shapes more or fewer rows
+        var columns = shape.columns == 12 ? player.Buttons.Count : shape.columns;
+        var rows = (player.Buttons.Count + columns - 1) / columns;
+        var size = (shape.spacing * new Vector2(columns - 1, rows - 1) + new Vector2(iconSize)) * scale;
+        var start = ClampToScreen(center - size / 2 - ImGuiHelpers.MainViewport.Pos, size);
+        usedAreas.Add((start, start + size));
 
-    private static void DrawTargetAbilities(IPlayerCharacter target, Player player, float scale, uint ms)
-    {
-        ReadStatuses(target);
-
-        var iconSpacing = 46 * scale;
-        var size = new Vector2((player.Buttons.Count + 1) * iconSpacing, iconSize * scale); // The first one is the job
-        var config = ARealmRecorded.Config;
-        var pos = config.TargetAbilitiesX >= 0 ? ClampToScreen(new Vector2(config.TargetAbilitiesX, config.TargetAbilitiesY), size) : GetFreeSpace(size, scale);
-        AddUsedArea(pos, size);
-
-        var drawList = BeginDragWindow("Replay Target Abilities", pos, size, Vector2.Zero, ref config.TargetAbilitiesX, ref config.TargetAbilitiesY);
         var icon = new Vector2(iconSize * scale);
-        if (DalamudApi.TextureProvider.TryGetFromGameIcon(new GameIconLookup(62100 + player.Job), out var jobTexture))
-            drawList.AddImage(jobTexture.GetWrapOrEmpty().Handle, pos, pos + icon);
-        if (!ReplayNames.TryGetName(target.EntityId, out var name))
-            name = target.Name.TextValue;
-        if (pos.X - ImGuiHelpers.MainViewport.Pos.X > 180 * scale)
-            PlaybackControlsUI.DrawGameText(drawList, name, pos + new Vector2(-6, 14) * scale, 16 * scale, scale, 1);
-        else // No space on the left
-            PlaybackControlsUI.DrawGameText(drawList, name, pos + new Vector2(0, -20) * scale, 16 * scale, scale, 0);
-
         for (var i = 0; i < player.Buttons.Count; i++)
         {
             var button = player.Buttons[i];
-            var iconPos = pos + new Vector2((i + 1) * iconSpacing, 0);
+            var iconPos = start + shape.spacing * new Vector2(i % columns, i / columns) * scale;
             var last = button.Uses.FindLastIndex(use => use.ms <= ms);
             if (last < 0 || ms - button.Uses[last].ms >= litMS)
             {
@@ -821,16 +811,17 @@ public static unsafe class ReplayHotbars
             drawList.AddRectFilled(iconPos, iconPos + icon, GetAlpha(0.5f * light) | 0xFFFFFF, icon.X * 0.1f);
             drawList.AddRect(iconPos, iconPos + icon, GetAlpha(0.4f + 0.6f * light) | 0xFFD080, icon.X * 0.1f, ImDrawFlags.None, 3 * scale);
         }
-        EndDragWindow();
     }
 
     // Everything here only depends on the playback time, so it's also right after rewinding and at any speed
-    private static void DrawRecentAbilities(Player player, bool isMoved, Vector2 size, float scale, uint ms)
+    private static void DrawRecentAbilities(Player player, uint ms)
     {
         var config = ARealmRecorded.Config;
-        var pos = isMoved ? ClampToScreen(new Vector2(config.RecentAbilitiesX - size.X, config.RecentAbilitiesY), size) : GetFreeSpace(size, scale);
-        var icon = new Vector2(size.Y);
-        var spacing = size.X / recentCount;
+        var scale = AtkUnitBase.GetGlobalUIScale();
+        var spacing = recentSpacing * scale;
+        var icon = new Vector2(recentIconSize * scale);
+        var size = new Vector2(recentCount * spacing, icon.Y);
+        var pos = config.RecentAbilitiesX >= 0 ? ClampToScreen(new Vector2(config.RecentAbilitiesX - size.X, config.RecentAbilitiesY), size) : GetFreeSpace(size, 8 * scale);
         var right = pos.X + size.X;
 
         // Each new action moves the older ones to the left
@@ -846,15 +837,16 @@ public static unsafe class ReplayHotbars
             icons.Add((player.Actions[i].action, right - shift * spacing, Math.Clamp(alpha, 0, 1)));
         }
 
-        const string window = "Replay Recent Abilities";
-        if (icons.Count == 0 && draggedWindow != window) return;
+        if (icons.Count == 0 && !isHeld) return;
 
         // Only as big as the icons in it, so that it doesn't block clicks on players
         var left = icons.Count > 0 ? MathF.Min(icons[^1].x, right - icon.X) : right - icon.X;
-        var drawList = BeginDragWindow(window, new Vector2(left, pos.Y), new Vector2(right - left, size.Y), new Vector2(right - left, 0), ref config.RecentAbilitiesX, ref config.RecentAbilitiesY);
+        var drawList = BeginDragWindow(new Vector2(left, pos.Y), new Vector2(right - left, size.Y));
         foreach (var (action, x, alpha) in icons)
             DrawTexture(drawList, action, new Vector2(x, pos.Y), icon, alpha);
-        EndDragWindow();
+        drawList.PopClipRect();
+        ImGui.End();
+        ImGui.PopStyleVar(3);
     }
 
     private static uint GetAlpha(float alpha) => (uint)(alpha * 255) << 24;
@@ -867,7 +859,7 @@ public static unsafe class ReplayHotbars
     }
 
     // An invisible button takes the clicks, so dragging doesn't also click on what is behind it
-    private static ImDrawListPtr BeginDragWindow(string name, Vector2 pos, Vector2 size, Vector2 savedCorner, ref int savedX, ref int savedY)
+    private static ImDrawListPtr BeginDragWindow(Vector2 pos, Vector2 size)
     {
         ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
         ImGui.PushStyleVar(ImGuiStyleVar.WindowMinSize, Vector2.One);
@@ -875,28 +867,28 @@ public static unsafe class ReplayHotbars
         ImGuiHelpers.ForceNextWindowMainViewport();
         ImGui.SetNextWindowPos(pos);
         ImGui.SetNextWindowSize(size);
-        ImGui.Begin(name, ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav);
+        ImGui.Begin("Replay Recent Abilities", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav);
         ImGui.InvisibleButton("Drag", size);
 
         if (ImGui.IsItemActivated())
         {
-            draggedWindow = name;
+            isHeld = true;
             isDragged = false;
-            dragOffset = pos + savedCorner - ImGui.GetMousePos();
+            dragOffset = pos + new Vector2(size.X, 0) - ImGui.GetMousePos();
         }
 
-        if (draggedWindow == name)
+        if (isHeld)
         {
             if (ImGui.IsMouseDragging(ImGuiMouseButton.Left))
             {
                 var saved = Vector2.Max(ImGui.GetMousePos() + dragOffset - ImGuiHelpers.MainViewport.Pos, Vector2.Zero);
-                savedX = (int)saved.X;
-                savedY = (int)saved.Y;
+                ARealmRecorded.Config.RecentAbilitiesX = (int)saved.X;
+                ARealmRecorded.Config.RecentAbilitiesY = (int)saved.Y;
                 isDragged = true;
             }
             else if (!ImGui.IsMouseDown(ImGuiMouseButton.Left))
             {
-                draggedWindow = null;
+                isHeld = false;
                 if (isDragged)
                     ARealmRecorded.Config.Save();
             }
@@ -907,15 +899,6 @@ public static unsafe class ReplayHotbars
         return drawList;
     }
 
-    private static void EndDragWindow()
-    {
-        ImGui.GetWindowDrawList().PopClipRect();
-        ImGui.End();
-        ImGui.PopStyleVar(3);
-    }
-
-    private static void AddUsedArea(Vector2 pos, Vector2 size) => usedAreas.Add((pos, pos + size));
-
     // The game's playback window and the buttons above it
     private static void AddPlaybackArea()
     {
@@ -923,32 +906,30 @@ public static unsafe class ReplayHotbars
         if (addon == null || !addon->IsVisible || addon->RootNode == null) return;
 
         var pos = new Vector2(addon->X, addon->Y) + ImGuiHelpers.MainViewport.Pos;
-        var buttons = new Vector2(0, 40 * ImGuiHelpers.GlobalScale);
-        AddUsedArea(pos - buttons, new Vector2(addon->RootNode->GetWidth(), addon->RootNode->GetHeight()) * addon->Scale + buttons);
+        var buttons = new Vector2(0, 40 * ImGuiHelpers.GlobalScale * ARealmRecorded.Config.PlaybackWindowScale);
+        usedAreas.Add((pos - buttons, pos + new Vector2(addon->RootNode->GetWidth(), addon->RootNode->GetHeight()) * addon->Scale));
     }
 
     // Positions are saved relative to the screen
     private static Vector2 ClampToScreen(Vector2 pos, Vector2 size) =>
         ImGuiHelpers.MainViewport.Pos + Vector2.Clamp(pos, Vector2.Zero, Vector2.Max(ImGuiHelpers.MainViewport.Size - size, Vector2.Zero));
 
-    // In the middle of the screen, just above the lowest hotbar there
-    private static Vector2 GetFreeSpace(Vector2 size, float scale)
+    // Just above the first hotbar, or the nearest free place from there
+    private static Vector2 GetFreeSpace(Vector2 size, float gap)
     {
         var screenPos = ImGuiHelpers.MainViewport.Pos;
         var screenSize = ImGuiHelpers.MainViewport.Size;
-        var gap = 8 * scale;
-        var start = screenPos + new Vector2((screenSize.X - size.X) / 2, screenSize.Y - size.Y - 100 * scale);
-
-        var lowest = 0f;
-        foreach (var (min, max) in usedAreas)
-        {
-            if (min.X < start.X + size.X && max.X > start.X && min.Y > screenPos.Y + screenSize.Y / 2)
-                lowest = MathF.Max(lowest, min.Y);
-        }
-        if (lowest > 0)
-            start.Y = lowest - size.Y - gap;
+        var start = usedAreas.Count > 0
+            ? new Vector2((usedAreas[0].min.X + usedAreas[0].max.X - size.X) / 2, usedAreas[0].min.Y - size.Y - gap)
+            : screenPos + new Vector2((screenSize.X - size.X) / 2, screenSize.Y - size.Y - 100 * AtkUnitBase.GetGlobalUIScale());
+        start = ClampToScreen(start - screenPos, size);
+        AddPlaybackArea();
 
         for (var pos = start; pos.Y >= screenPos.Y; pos.Y -= gap)
+        {
+            if (!IsAreaUsed((pos, pos + size), 0)) return pos;
+        }
+        for (var pos = start; pos.Y + size.Y <= screenPos.Y + screenSize.Y; pos.Y += gap)
         {
             if (!IsAreaUsed((pos, pos + size), 0)) return pos;
         }
@@ -1127,7 +1108,7 @@ public static unsafe class ReplayHotbars
         players.Clear();
         recorder = null;
         limitGauge.Clear();
-        draggedWindow = null;
+        isHeld = false;
         lastStatus = null;
     }
 }

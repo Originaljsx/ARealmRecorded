@@ -52,12 +52,6 @@ public static unsafe partial class ReplayNames
         DalamudApi.NamePlateGui.RequestRedraw();
     }
 
-    public static bool TryGetName(uint entityID, out string name)
-    {
-        name = null;
-        return ARealmRecorded.Config.EnableRealNames && names.TryGetValue(entityID, out name);
-    }
-
     private static void OnNamePlateUpdate(INamePlateUpdateContext context, IReadOnlyList<INamePlateUpdateHandler> handlers)
     {
         if (!ARealmRecorded.Config.EnableRealNames || names.Count == 0 || !Common.ContentsReplayModule->InPlayback) return;
