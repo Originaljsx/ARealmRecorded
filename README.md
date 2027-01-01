@@ -15,6 +15,8 @@ Turn off the original A Realm Recorded first, the two can't run together.
 
 Type `/dutyrecorder` to open the list of recordings.
 
+Recordings are deleted after 14 days. Click the star next to one to keep it, or change the number of days in the settings.
+
 ## Before your first match
 
 - Finish the level 70 quest Recall of Duty (Wandering Minstrel, Revenant's Toll).

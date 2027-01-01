@@ -196,9 +196,10 @@ public static unsafe class ReplayListUI
             ImGui.EndCombo();
         }
 
-        if (!ImGui.BeginTable("ReplaysTable", 2, ImGuiTableFlags.Sortable | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.ScrollY)) return;
+        if (!ImGui.BeginTable("ReplaysTable", 3, ImGuiTableFlags.Sortable | ImGuiTableFlags.BordersInnerV | ImGuiTableFlags.BordersOuter | ImGuiTableFlags.SizingFixedFit | ImGuiTableFlags.ScrollY)) return;
 
         ImGui.TableSetupScrollFreeze(0, 1);
+        ImGui.TableSetupColumn("##Favorite", ImGuiTableColumnFlags.NoSort);
         ImGui.TableSetupColumn("Date", ImGuiTableColumnFlags.PreferSortDescending);
         ImGui.TableSetupColumn("Name", ImGuiTableColumnFlags.WidthStretch);
         ImGui.TableHeadersRow();
@@ -206,7 +207,7 @@ public static unsafe class ReplayListUI
         var sortspecs = ImGui.TableGetSortSpecs();
         if (sortspecs.SpecsDirty || needSort || ImGui.IsWindowAppearing())
         {
-            if (sortspecs.Specs.ColumnIndex == 0)
+            if (sortspecs.Specs.ColumnIndex == 1)
             {
                 // Date
                 Game.ReplayList = sortspecs.Specs.SortDirection == ImGuiSortDirection.Ascending
@@ -232,12 +233,32 @@ public static unsafe class ReplayListUI
             var fileName = file.Name;
             var displayName = displayNameRegex.Match(fileName) is { Success: true } match ? match.Groups[1].Value : fileName[..fileName.LastIndexOf('.')];
             var isPlayable = replay.header.IsPlayable;
-            var autoRenamed = file.Directory?.Name == "autorenamed";
+            var autoRenamed = Game.IsAutoRenamed(file);
+            var isFavorite = Game.IsFavorite(file);
 
             if (search != string.Empty && !displayName.Contains(search, StringComparison.OrdinalIgnoreCase)) continue;
             if (selectedContent != 0 && header.ContentFinderCondition.RowId != selectedContent) continue;
 
             ImGui.TableNextRow();
+            ImGui.TableNextColumn();
+            if (autoRenamed || isFavorite)
+            {
+                bool isPressed;
+                using (ImGuiEx.FontBlock.Begin(UiBuilder.IconFont))
+                using (ImGuiEx.StyleColorBlock.Begin(ImGuiCol.Button, 0u))
+                using (ImGuiEx.StyleColorBlock.Begin(ImGuiCol.Text, isFavorite ? 0xFF40C8FF : ImGui.GetColorU32(ImGuiCol.TextDisabled)))
+                    isPressed = ImGui.SmallButton($"{FontAwesomeIcon.Star.ToIconString()}##{path}");
+                ImGuiEx.SetItemTooltip(isFavorite ? "Remove from favorites." : "Add to favorites, so it isn't deleted automatically.");
+
+                if (isPressed)
+                {
+                    Game.ToggleFavorite(file);
+                    editingReplay = -1;
+                    needSort = true;
+                    break;
+                }
+            }
+
             ImGui.TableNextColumn();
             using (ImGuiEx.StyleColorBlock.Begin(ImGuiCol.Text, ImGui.GetColorU32(ImGuiCol.TextDisabled), !isPlayable))
                 ImGui.TextUnformatted(DateTimeOffset.FromUnixTimeSeconds(header.timestamp).LocalDateTime.ToString("g"));
@@ -356,7 +377,10 @@ public static unsafe class ReplayListUI
         ImGuiEx.SetItemTooltip("Enables the game's recording icon next to the world / time information (Server info bar).");
 
         save |= ImGui.InputInt("Max Replays", ref ARealmRecorded.Config.MaxAutoRenamedReplays);
-        ImGuiEx.SetItemTooltip("Max number of replays to keep in the autorenamed folder.");
+        ImGuiEx.SetItemTooltip("Max number of replays to keep in the autorenamed folder. Favorites don't count.");
+
+        save |= ImGui.InputInt("Delete After (Days)", ref ARealmRecorded.Config.DeleteAfterDays);
+        ImGuiEx.SetItemTooltip("Deletes replays in the autorenamed folder when they are this old, 0 to keep them.\nFavorites and replays you renamed are never deleted.");
 
         save |= ImGui.InputInt("Max Deleted Replays", ref ARealmRecorded.Config.MaxDeletedReplays);
         ImGuiEx.SetItemTooltip("Max number of replays to keep in the deleted folder.");

@@ -9,6 +9,8 @@ public class Configuration : PluginConfiguration, IPluginConfiguration
     public bool EnableRecordingIcon = false;
     public int MaxAutoRenamedReplays = 30;
     public int MaxDeletedReplays = 10;
+    public int DeleteAfterDays = 14; // 0 to keep them
+    public long AutoDeleteStart = 0; // Older replays count from here, so there is time to favorite them after the update
     public bool EnablePlaybackControlHiding = false;
     public bool EnableHideOwnName = false;
     public bool EnableQuickLoad = true;

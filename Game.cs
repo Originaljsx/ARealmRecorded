@@ -21,6 +21,7 @@ public static unsafe class Game
 {
     public static readonly string replayFolder = Path.Combine(Framework.Instance()->UserPathString, "replay");
     public static readonly string autoRenamedFolder = Path.Combine(replayFolder, "autorenamed");
+    public static readonly string favoritesFolder = Path.Combine(replayFolder, "favorites");
     public static readonly string archiveZip = Path.Combine(replayFolder, "archive.zip");
     public static readonly string deletedFolder = Path.Combine(replayFolder, "deleted");
     private static readonly Regex bannedFileCharacters = new("[\\\\\\/:\\*\\?\"\\<\\>\\|\u0000-\u001F]");
@@ -268,6 +269,7 @@ public static unsafe class Game
                 DalamudApi.Framework.RunOnTick(() =>
                 {
                     AutoRenameReplay();
+                    DeleteOldReplays();
                     Common.ContentsReplayModule->SetSavedReplayCIDs(DalamudApi.PlayerState.ContentId);
                 }, default, 30);
                 break;
@@ -336,7 +338,9 @@ public static unsafe class Game
                     renamedDirectory = null;
             }
 
-            var list = (from file in directory.GetFiles().Concat(renamedDirectory?.GetFiles() ?? [])
+            var favoritesDirectory = new DirectoryInfo(favoritesFolder);
+
+            var list = (from file in directory.GetFiles().Concat(renamedDirectory?.GetFiles() ?? []).Concat(favoritesDirectory.Exists ? favoritesDirectory.GetFiles() : [])
                     where file.Extension == ".dat"
                     let replay = ReadReplayHeaderAndChapters(file.FullName)
                     where replay is { header.IsValid: true }
@@ -357,12 +361,64 @@ public static unsafe class Game
     {
         try
         {
-            file.MoveTo(Path.Combine(replayFolder, $"{name}.dat"));
+            file.MoveTo(Path.Combine(IsFavorite(file) ? favoritesFolder : replayFolder, $"{name}.dat"));
         }
         catch (Exception e)
         {
             DalamudApi.PrintError($"Failed to rename replay\n{e}");
         }
+    }
+
+    public static bool IsAutoRenamed(FileInfo file) => file.Directory?.Name == "autorenamed";
+
+    public static bool IsFavorite(FileInfo file) => file.Directory?.Name == "favorites";
+
+    // Favorites have their own folder, so nothing that cleans up the autorenamed folder can delete them
+    public static void ToggleFavorite(FileInfo file)
+    {
+        try
+        {
+            var oldPath = file.FullName;
+            var folder = IsFavorite(file) ? autoRenamedFolder : favoritesFolder;
+            Directory.CreateDirectory(folder);
+            file.MoveTo(Path.Combine(folder, file.Name));
+            if (LastSelectedReplay == oldPath)
+                LastSelectedReplay = file.FullName;
+            if (ARealmRecorded.Config.LastLoadedReplay == oldPath)
+            {
+                ARealmRecorded.Config.LastLoadedReplay = file.FullName;
+                ARealmRecorded.Config.Save();
+            }
+        }
+        catch (Exception e)
+        {
+            DalamudApi.PrintError($"Failed to move replay\n{e}");
+        }
+
+        GetReplayList();
+    }
+
+    // Only the autorenamed folder, replays in the game's slots and ones renamed by the player aren't in it
+    public static void DeleteOldReplays()
+    {
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (ARealmRecorded.Config.AutoDeleteStart == 0)
+        {
+            ARealmRecorded.Config.AutoDeleteStart = now;
+            ARealmRecorded.Config.Save();
+        }
+
+        if (ARealmRecorded.Config.DeleteAfterDays <= 0 || Common.ContentsReplayModule->InPlayback) return;
+
+        var oldest = now - ARealmRecorded.Config.DeleteAfterDays * 86_400L;
+        if (ARealmRecorded.Config.AutoDeleteStart > oldest) return;
+
+        var oldReplays = GetReplayList().Where(t => IsAutoRenamed(t.Item1) && t.Item2.header.timestamp > 0 && t.Item2.header.timestamp < oldest).OrderBy(t => t.Item2.header.timestamp).ToList();
+        foreach (var (file, _) in oldReplays)
+            DeleteReplay(file);
+
+        if (oldReplays.Count > 0)
+            DalamudApi.LogInfo($"Deleted {oldReplays.Count} replays older than {ARealmRecorded.Config.DeleteAfterDays} days");
     }
 
     public static void AutoRenameReplay()
@@ -609,6 +665,8 @@ public static unsafe class Game
 
         if (Common.ContentsReplayModule->InPlayback && Common.ContentsReplayModule->fileStream != nint.Zero && *(long*)Common.ContentsReplayModule->fileStream == 0)
             ReplayManager.LoadReplay(ARealmRecorded.Config.LastLoadedReplay);
+
+        DeleteOldReplays();
     }
 
     public static void Dispose()
