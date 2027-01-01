@@ -46,6 +46,9 @@ public static unsafe class ReplayHotbars
     private const ushort playerSpawnLength = 664;
     private const int playerSpawnJob = 151;
     private const ushort castLength = 32;
+    private const ushort actorUpdateLength = 24;
+    private const ushort lifeCategory = 2; // 1 is alive, 2 is dead
+    private const ushort statusLostCategory = 21;
     private const ushort selfUpdateLength = 40;
     private const ushort directorUpdateCategory = 109;
     private const ushort limitGaugeCategory = 505;
@@ -59,6 +62,28 @@ public static unsafe class ReplayHotbars
     private static readonly uint[] commonActions = [ 29711, 29056, 29054, sprintAction ]; // Recuperate, Purify, Guard, Sprint
 
     private const uint comboMS = 15_000;
+
+    // What makes a cooldown shorter besides time, from the action descriptions
+    private const int reset = int.MaxValue;
+    private static readonly (uint action, byte group, int cutMS)[] actionCuts =
+    [
+        (39189, 2, reset), (39189, 5, reset), // Rattling Coil: Uncoiled Fury, Snake Scales
+        (29246, 2, 6_000), // Fall Malefic with Double Cast
+        (29391, 3, 4_000), (29392, 3, 4_000) // Powerful Shot and Pitch Perfect: Harmonic Arrow
+    ];
+    // When a player dies that was hit with the action, or with any action if it's 0
+    private static readonly (uint job, uint action, uint withinMS, byte group, int cutMS)[] deathCuts =
+    [
+        (32, 29092, 12_500, 2, reset), // Plunge
+        (41, 0, 10_000, 8, 15_000) // Rattling Coil, for kills and assists. Assists aren't in the recording, the time is a guess
+    ];
+    private const uint temperaCoat = 39211;
+    private const uint temperaGrassa = 39212;
+    private const uint temperaCoatStatus = 4114;
+    private const uint temperaCoatMS = 9_800; // It lasts 10 seconds, it was fully absorbed when it's lost before that
+    private const byte temperaCoatGroup = 4;
+    private const int temperaCoatCutMS = 5_000;
+    private static readonly uint[] harmonicArrows = [ 41464, 41465, 41466, 41964 ]; // With 1 to 4 charges, it uses all of them
 
     // These are in the recording as actions, but nobody presses them
     private const ushort effectIcon = 405;
@@ -97,6 +122,7 @@ public static unsafe class ReplayHotbars
         public readonly Dictionary<byte, List<Use>> Cooldowns = [];
         public readonly List<(uint ms, uint action)> Actions = [];
         public readonly Dictionary<uint, uint> Casts = [];
+        public readonly Dictionary<(uint target, uint action), uint> Hits = [];
         public readonly List<Button> Buttons = []; // All actions of the job
     }
 
@@ -139,18 +165,52 @@ public static unsafe class ReplayHotbars
                 case castLength when data[2] == 1 && *(ushort*)data == *(uint*)(data + 4) && *(float*)(data + 8) is > 0 and <= 10:
                     GetPlayer(segment->objectID).Casts[*(uint*)(data + 4)] = segment->ms;
                     break;
+                case actorUpdateLength when *(ushort*)data == lifeCategory && *(uint*)(data + 4) == 1:
+                    // All cooldowns are ready after a respawn
+                    foreach (var group in GetPlayer(segment->objectID).Cooldowns.Keys)
+                    {
+                        if (group != globalCooldownGroup)
+                            CutCooldown(GetPlayer(segment->objectID), group, segment->ms, reset);
+                    }
+                    break;
+                case actorUpdateLength when *(ushort*)data == lifeCategory && *(uint*)(data + 4) == 2:
+                    AddDeath(segment->objectID, segment->ms);
+                    break;
+                case actorUpdateLength when *(ushort*)data == statusLostCategory && *(uint*)(data + 4) == temperaCoatStatus:
+                    var pictomancer = GetPlayer(segment->objectID);
+                    var last = pictomancer.Actions.FindLastIndex(use => use.action == temperaCoat);
+                    if (last >= 0 && segment->ms - pictomancer.Actions[last].ms < temperaCoatMS)
+                        CutCooldown(pictomancer, temperaCoatGroup, segment->ms, temperaCoatCutMS);
+                    break;
                 case 120 or 632 or 1208 or 1784 or 2360: // Depends on the number of targets
                     var id = *(uint*)(data + 8);
-                    if (*(ushort*)(data + 28) != id || data[30] != 0 || data[31] != 1) break; // Sent again when it hits, only the first one counts
+                    if (*(ushort*)(data + 28) != id) break;
+
+                    // The targets are after 64 bytes of effects for each of them
+                    var player = GetPlayer(segment->objectID);
+                    var targetCount = (segment->dataLength - 48) / 72;
+                    for (var i = 0; i < targetCount; i++)
+                        player.Hits[(*(uint*)(data + 48 + targetCount * 64 + i * 8), id)] = segment->ms;
+
+                    if (data[30] != 0 || data[31] != 1) break; // Sent again when it hits, only the first one counts
                     if (sheet.GetRowOrDefault(id) is not { IsPvP: true } action) break;
 
                     // Cooldowns start with the cast
-                    var player = GetPlayer(segment->objectID);
                     var ms = segment->ms;
                     if (player.Casts.Remove(id, out var castMS) && action.Cast100ms > 0 && ms - castMS < 10_000)
                         ms = castMS;
 
                     AddUse(player, action, ms);
+                    foreach (var (cutAction, group, cutMS) in actionCuts)
+                    {
+                        if (cutAction == id)
+                            CutCooldown(player, group, ms, cutMS);
+                    }
+
+                    // This also ends Tempera Coat, just before it in the recording, but that doesn't make the cooldown shorter
+                    if (id == temperaGrassa && player.Cooldowns.TryGetValue(temperaCoatGroup, out var uses) && uses.Count > 1 && uses[^1].MS == ms)
+                        uses.RemoveAt(uses.Count - 1);
+
                     if (action.Icon != effectIcon && Array.IndexOf(effectActions, id) < 0)
                         player.Actions.Add((segment->ms, id));
                     break;
@@ -273,10 +333,28 @@ public static unsafe class ReplayHotbars
         return 0;
     }
 
+    private static void AddDeath(uint id, uint ms)
+    {
+        foreach (var (playerID, player) in players)
+        {
+            if (playerID == id) continue;
+            foreach (var (job, action, withinMS, group, cutMS) in deathCuts)
+            {
+                if (player.Job != job) continue;
+                foreach (var (hit, hitMS) in player.Hits)
+                {
+                    if (hit.target != id || action != 0 && hit.action != action || ms - hitMS > withinMS) continue;
+                    CutCooldown(player, group, ms, cutMS);
+                    break;
+                }
+            }
+        }
+    }
+
     private static void AddUse(Player player, Lumina.Excel.Sheets.Action action, uint ms)
     {
         if (action.CooldownGroup is not 0 and not globalCooldownGroup)
-            AddUse(player, action.CooldownGroup, ms, action.Recast100ms * 100, Math.Max((int)action.MaxCharges, 1));
+            AddUse(player, action.CooldownGroup, ms, action.Recast100ms * 100, Math.Max((int)action.MaxCharges, 1), Math.Max(Array.IndexOf(harmonicArrows, action.RowId) + 1, 1));
 
         if (action.CooldownGroup == globalCooldownGroup)
             AddUse(player, globalCooldownGroup, ms, action.Recast100ms * 100, 1);
@@ -284,7 +362,7 @@ public static unsafe class ReplayHotbars
             AddUse(player, globalCooldownGroup, ms, globalCooldownMS, 1);
     }
 
-    private static void AddUse(Player player, byte group, uint ms, int recastMS, int charges)
+    private static void AddUse(Player player, byte group, uint ms, int recastMS, int charges, int usedCharges = 1)
     {
         if (!player.Cooldowns.TryGetValue(group, out var uses))
             player.Cooldowns[group] = uses = [];
@@ -292,13 +370,19 @@ public static unsafe class ReplayHotbars
         var readyMS = (long)ms;
         if (uses.Count > 0)
         {
-            // It was used, so a charge was ready. Packets can arrive late, and some effects shorten the global cooldown
+            // It was used, so its charges were ready. Packets can arrive late, and some effects shorten the global cooldown
             var last = uses[^1];
-            readyMS = Math.Min(last.ReadyMS, ms + (long)(charges - 1) * recastMS);
+            readyMS = Math.Min(last.ReadyMS, ms + (long)(charges - usedCharges) * recastMS);
             uses[^1] = last with { ReadyMS = readyMS };
         }
 
-        uses.Add(new Use(ms, Math.Max(readyMS, ms) + recastMS, recastMS, charges));
+        uses.Add(new Use(ms, Math.Max(readyMS, ms) + (long)usedCharges * recastMS, recastMS, charges));
+    }
+
+    private static void CutCooldown(Player player, byte group, uint ms, int cutMS)
+    {
+        if (player.Cooldowns.TryGetValue(group, out var uses) && uses[^1] is var last && last.ReadyMS > ms)
+            uses.Add(last with { MS = ms, ReadyMS = Math.Max(last.ReadyMS - cutMS, ms) });
     }
 
     private static bool TryGetCooldown(Player player, byte group, uint ms, out float remaining, out float recast, out int charges)

@@ -3,7 +3,7 @@
     "Author": "UnknownX",
     "Name": "A Realm Recorded PvP",
     "InternalName": "ARealmRecordedPvP",
-    "AssemblyVersion": "1.0.3.8",
+    "AssemblyVersion": "1.0.3.9",
     "Description": "A fork of A Realm Recorded by UnknownX that also records Crystalline Conflict. Turn off the original first, the two can't run together.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/Originaljsx/ARealmRecorded",
@@ -21,7 +21,7 @@
     "IsHide": false,
     "IsTestingExclusive": false,
     "DownloadCount": 0,
-    "LastUpdate": 1798759149,
+    "LastUpdate": 1798763141,
     "DownloadLinkInstall": "https://raw.githubusercontent.com/Originaljsx/ARealmRecorded/master/dist/latest.zip",
     "DownloadLinkTesting": "https://raw.githubusercontent.com/Originaljsx/ARealmRecorded/master/dist/latest.zip",
     "DownloadLinkUpdate": "https://raw.githubusercontent.com/Originaljsx/ARealmRecorded/master/dist/latest.zip"
